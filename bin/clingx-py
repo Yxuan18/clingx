@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""clingx 启动脚本：定位到仓库根目录后运行包。"""
+
+import os
+import sys
+
+REAL = os.path.realpath(__file__)
+ROOT = os.path.dirname(os.path.dirname(REAL))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from clingx.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

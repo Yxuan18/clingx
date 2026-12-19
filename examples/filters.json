@@ -1,0 +1,9 @@
+[
+  {"name": "快速搜索", "hotkey": "option+space", "input": true},
+  {"name": "最近下载", "hotkey": "cmd+option+1", "query": "in:downloads"},
+  {"name": "桌面文件", "hotkey": "cmd+option+2", "query": "file: in:desktop"},
+  {"name": "PDF 文档", "hotkey": "cmd+option+3", "query": ".pdf"},
+  {"name": "截图图片", "hotkey": "cmd+option+4", "query": "in:desktop .png .jpg .jpeg"},
+  {"name": "文档里的预算", "hotkey": "cmd+option+5", "query": "[预算] in:documents"},
+  {"name": "我的文件夹", "hotkey": "cmd+option+6", "query": "folder: in:home"}
+]

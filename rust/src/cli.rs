@@ -1,0 +1,378 @@
+//! clingx 命令行入口（Rust 核心）。
+
+use std::time::Instant;
+
+use crate::index;
+use crate::json;
+use crate::search::{search, search_all, SearchError};
+use crate::server;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+}
+
+fn usage() -> &'static str {
+    "用法：clingx <search|index|serve|engine|version> [选项]\n运行 clingx --help 查看完整帮助。"
+}
+
+fn print_help() {
+    println!(
+        "clingx {} —— Cling 的伴随扩展：全盘索引搜索、[内容] 搜索、文件服务器、快捷筛选热键。
+
+用法：
+  clingx search <查询…> [-n N] [--all] [--json] [--deep] [--db PATH]
+  clingx index build [--db PATH] [--root DIR …]
+  clingx index stats [--db PATH] [--json]
+  clingx serve [--host HOST] [--port PORT] [--token TOKEN] [--no-token] [--db PATH] [--deep]
+  clingx engine [--db PATH]          内部持久搜索进程（helper 使用；stdin/stdout 逐行 JSON）
+  clingx version
+
+查询语法：模糊子序列（report）、\"字面短语\"、'字面、!排除、.pdf、ext:a;b、in:downloads、
+          folder:、file:、[内容词]、[a | b]、[!排除词]、content:词",
+        VERSION
+    );
+}
+
+fn parse_limit(s: &str) -> Option<usize> {
+    let v: i64 = s.parse().ok()?;
+    Some(if v <= 0 { 200 } else { v as usize })
+}
+
+fn cmd_search(args: &[String]) -> i32 {
+    let mut limit: usize = 200;
+    let mut all_results = false;
+    let mut json_out = false;
+    let mut deep = false;
+    let mut db: Option<String> = None;
+    let mut query_parts: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let mut positional_only = false;
+    while i < args.len() {
+        let a = &args[i];
+        if !positional_only && a == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if !positional_only && a.starts_with('-') && a != "-" {
+            match a.as_str() {
+                "-n" | "--limit" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("clingx search: {} 需要一个数字", a);
+                        return 2;
+                    }
+                    match parse_limit(&args[i]) {
+                        Some(v) => limit = v,
+                        None => {
+                            eprintln!("clingx search: 无效的数字：{}", args[i]);
+                            return 2;
+                        }
+                    }
+                }
+                "--all" => all_results = true,
+                "--json" => json_out = true,
+                "--deep" => deep = true,
+                "--db" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("clingx search: --db 需要一个路径");
+                        return 2;
+                    }
+                    db = Some(args[i].clone());
+                }
+                other => {
+                    if let Some(v) = other.strip_prefix("--limit=") {
+                        match parse_limit(v) {
+                            Some(n) => limit = n,
+                            None => {
+                                eprintln!("clingx search: 无效的数字：{}", v);
+                                return 2;
+                            }
+                        }
+                    } else if let Some(v) = other.strip_prefix("--db=") {
+                        db = Some(v.to_string());
+                    } else {
+                        eprintln!("clingx search: 未知选项：{}", other);
+                        eprintln!("{}", usage());
+                        return 2;
+                    }
+                }
+            }
+        } else {
+            query_parts.push(a.clone());
+        }
+        i += 1;
+    }
+    if query_parts.is_empty() {
+        eprintln!("clingx search: 需要查询词");
+        eprintln!("{}", usage());
+        return 2;
+    }
+    let text = query_parts.join(" ");
+    if deep && !crate::content::rg_available() {
+        eprintln!("提示：未找到 ripgrep（rg），--deep 内容搜索不会返回结果。可运行 brew install ripgrep 安装。");
+    }
+    let found = if all_results {
+        search_all(&text, db.as_deref(), deep)
+    } else {
+        search(&text, limit, db.as_deref(), deep)
+    };
+    match found {
+        Ok(res) => {
+            for w in &res.warnings {
+                eprintln!("提示：{}", w);
+            }
+            if json_out {
+                println!("{}", res.to_json());
+            } else {
+                for r in &res.results {
+                    println!("{}", r.path);
+                }
+            }
+            0
+        }
+        Err(SearchError::IndexMissing(p)) => {
+            eprintln!("索引不存在：{}", p);
+            eprintln!("请先运行：clingx index build");
+            2
+        }
+        Err(SearchError::IndexOpen(m)) => {
+            eprintln!("{}", m);
+            2
+        }
+    }
+}
+
+fn cmd_index(action: &str, args: &[String]) -> i32 {
+    let mut db: Option<String> = None;
+    let mut roots: Vec<String> = Vec::new();
+    let mut json_out = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "--db" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx index: --db 需要一个路径");
+                    return 2;
+                }
+                db = Some(args[i].clone());
+            }
+            "--root" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx index: --root 需要一个目录");
+                    return 2;
+                }
+                roots.push(args[i].clone());
+            }
+            "--json" => json_out = true,
+            _ => {
+                if let Some(v) = a.strip_prefix("--db=") {
+                    db = Some(v.to_string());
+                } else if let Some(v) = a.strip_prefix("--root=") {
+                    roots.push(v.to_string());
+                } else {
+                    eprintln!("clingx index: 未知参数：{}", a);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    let dbp = index::db_path(db.as_deref());
+    match action {
+        "build" => {
+            let tty = unsafe { isatty(2) } != 0;
+            let mut last = Instant::now();
+            let mut progress = |n: u64| {
+                if tty && last.elapsed().as_millis() >= 500 {
+                    eprint!("\r已扫描 {} 项…", index::commafy(n));
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
+                    last = Instant::now();
+                }
+            };
+            match index::build(&dbp, &roots, &mut progress) {
+                Ok(info) => {
+                    if tty {
+                        eprint!("\r{: <40}\r", "");
+                    }
+                    println!(
+                        "索引完成：{} 个文件，{} 个文件夹，用时 {:.2} 秒",
+                        index::commafy(info.files),
+                        index::commafy(info.dirs),
+                        info.duration_s
+                    );
+                    println!("索引文件：{}", info.db);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("建立索引失败：{}", e);
+                    1
+                }
+            }
+        }
+        "stats" => {
+            let st = index::stats(&dbp);
+            if json_out {
+                println!("{}", index::stats_json(&st));
+                return if st.exists { 0 } else { 1 };
+            }
+            if !st.exists {
+                println!("尚未建立索引：{}", st.db);
+                return 1;
+            }
+            println!("索引文件：{}", st.db);
+            println!(
+                "文件：{}  文件夹：{}  大小：{:.1} MB",
+                index::commafy(st.files),
+                index::commafy(st.dirs),
+                st.size_bytes as f64 / 1_048_576.0
+            );
+            println!("built_at：{}", json::iso_utc(st.built_at));
+            println!("duration_s：{:.2}", st.duration_ms as f64 / 1000.0);
+            println!("roots：{}", st.roots);
+            0
+        }
+        other => {
+            eprintln!("clingx index: 未知子命令：{}（可用：build、stats）", other);
+            2
+        }
+    }
+}
+
+fn cmd_engine(args: &[String]) -> i32 {
+    let mut db: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--db" {
+            i += 1;
+            if i >= args.len() {
+                eprintln!("clingx engine: --db 需要一个路径");
+                return 2;
+            }
+            db = Some(args[i].clone());
+        } else if let Some(v) = a.strip_prefix("--db=") {
+            db = Some(v.to_string());
+        } else {
+            eprintln!("clingx engine: 未知选项：{}", a);
+            return 2;
+        }
+        i += 1;
+    }
+    crate::engine::run(db.as_deref())
+}
+
+fn cmd_serve(args: &[String]) -> i32 {
+    let mut host = "0.0.0.0".to_string();
+    let mut port: u16 = 8765;
+    let mut token: Option<String> = None;
+    let mut no_token = false;
+    let mut db: Option<String> = None;
+    let mut deep = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "--host" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx serve: --host 需要一个地址");
+                    return 2;
+                }
+                host = args[i].clone();
+            }
+            "--port" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx serve: --port 需要一个端口号");
+                    return 2;
+                }
+                match args[i].parse::<u16>() {
+                    Ok(v) => port = v,
+                    Err(_) => {
+                        eprintln!("clingx serve: 无效的端口：{}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--token" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx serve: --token 需要一个字符串");
+                    return 2;
+                }
+                token = Some(args[i].clone());
+            }
+            "--no-token" => no_token = true,
+            "--db" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx serve: --db 需要一个路径");
+                    return 2;
+                }
+                db = Some(args[i].clone());
+            }
+            "--deep" => deep = true,
+            other => {
+                if let Some(v) = other.strip_prefix("--host=") {
+                    host = v.to_string();
+                } else if let Some(v) = other.strip_prefix("--port=") {
+                    match v.parse::<u16>() {
+                        Ok(p) => port = p,
+                        Err(_) => {
+                            eprintln!("clingx serve: 无效的端口：{}", v);
+                            return 2;
+                        }
+                    }
+                } else if let Some(v) = other.strip_prefix("--token=") {
+                    token = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--db=") {
+                    db = Some(v.to_string());
+                } else {
+                    eprintln!("clingx serve: 未知选项：{}", other);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    server::serve(&host, port, db, token, no_token, deep)
+}
+
+pub fn run(args: Vec<String>) -> i32 {
+    if args.is_empty() {
+        eprintln!("{}", usage());
+        return 2;
+    }
+    match args[0].as_str() {
+        "--version" | "-V" | "version" => {
+            println!("clingx {}", VERSION);
+            0
+        }
+        "--help" | "-h" | "help" => {
+            print_help();
+            0
+        }
+        "search" => cmd_search(&args[1..]),
+        "index" => {
+            if args.len() < 2 {
+                eprintln!("clingx index: 需要子命令：build 或 stats");
+                return 2;
+            }
+            cmd_index(&args[1], &args[2..])
+        }
+        "serve" => cmd_serve(&args[1..]),
+        "engine" => cmd_engine(&args[1..]),
+        other => {
+            eprintln!("clingx: 未知命令：{}", other);
+            eprintln!("{}", usage());
+            2
+        }
+    }
+}

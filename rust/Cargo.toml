@@ -1,0 +1,16 @@
+[package]
+name = "clingx"
+version = "0.2.0"
+edition = "2021"
+description = "Cling 的伴随扩展：全盘索引搜索、[内容] 搜索、文件服务器、快捷筛选热键（Rust 核心）"
+license = "MIT"
+
+[dependencies]
+regex = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
