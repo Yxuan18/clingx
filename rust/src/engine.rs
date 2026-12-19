@@ -7,7 +7,7 @@
 //! - 协议只走 stdout；解析/打开失败都变成一行错误 JSON，不因坏请求或坏索引退出。
 //!
 //! 请求：{"cmd":"search","query":"…","limit":100,"deep":false}
-//!       {"cmd":"stats"} / {"cmd":"ping"} / {"cmd":"shutdown"}
+//!       {"cmd":"recent","limit":200} / {"cmd":"stats"} / {"cmd":"ping"} / {"cmd":"shutdown"}
 //! 响应：搜索成功为 SearchResult 同款 JSON；失败为 {"ok":false,"code":2,"error":"…"}。
 
 use std::fs;
@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::index::{self, Index};
 use crate::json;
-use crate::search::{execute_search, execute_search_all, DupeCache};
+use crate::search::{execute_search_all, execute_search_offset, recent_files, DupeCache};
 
 const MAX_LINE_BYTES: usize = 1_048_576;
 
@@ -59,6 +59,7 @@ struct Request {
     cmd: String,
     query: String,
     limit: usize,
+    offset: usize,
     deep: bool,
     all: bool,
 }
@@ -319,6 +320,7 @@ fn parse_request(line: &str) -> Result<Request, String> {
         cmd: String::new(),
         query: String::new(),
         limit: 200,
+        offset: 0,
         deep: false,
         all: false,
     };
@@ -360,6 +362,14 @@ fn parse_request(line: &str) -> Result<Request, String> {
                     } else {
                         v as usize
                     };
+                }
+                "offset" => {
+                    let tok = p.parse_number_token()?;
+                    let v: f64 = tok.parse().map_err(|_| "offset 必须是数字".to_string())?;
+                    if !v.is_finite() || v < 0.0 {
+                        return Err("offset 必须是非负数".to_string());
+                    }
+                    req.offset = if v > 1_000_000.0 { 1_000_000 } else { v as usize };
                 }
                 "deep" => {
                     req.deep = p.parse_bool()?;
@@ -415,7 +425,14 @@ impl Engine {
         self.dupe_cache.clear();
     }
 
-    fn search_response(&mut self, query: &str, limit: usize, deep: bool, all: bool) -> String {
+    fn search_response(
+        &mut self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+        deep: bool,
+        all: bool,
+    ) -> String {
         let current = file_stamp(&self.db_path);
         if current != self.stamp {
             self.reset();
@@ -444,9 +461,9 @@ impl Engine {
         let cache = &mut self.dupe_cache;
         let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
             if all {
-                execute_search_all(query, deep, idx, cache)
+                execute_search_all(query, offset, deep, idx, cache)
             } else {
-                execute_search(query, limit, deep, idx, cache)
+                execute_search_offset(query, limit, offset, deep, idx, cache)
             }
         }));
         match res {
@@ -454,6 +471,37 @@ impl Engine {
             Err(_) => {
                 self.reset();
                 error_json(2, "搜索引擎内部错误，已重置索引状态")
+            }
+        }
+    }
+
+    fn recent_response(&mut self, limit: usize) -> String {
+        let current = file_stamp(&self.db_path);
+        if current != self.stamp {
+            self.reset();
+            match current {
+                None => return error_json(2, &format!("索引不存在：{}", self.db_path)),
+                Some(stamp) => match Index::open(&self.db_path) {
+                    Ok(idx) => {
+                        self.index = Some(idx);
+                        self.stamp = Some(stamp);
+                    }
+                    Err(e) => {
+                        return error_json(2, &format!("无法打开索引 {}：{}", self.db_path, e));
+                    }
+                },
+            }
+        }
+        let idx = match self.index.as_ref() {
+            Some(i) => i,
+            None => return error_json(2, &format!("索引不存在：{}", self.db_path)),
+        };
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| recent_files(limit, idx)));
+        match res {
+            Ok(r) => r.to_json(),
+            Err(_) => {
+                self.reset();
+                error_json(2, "最近文件查询内部错误，已重置索引状态")
             }
         }
     }
@@ -466,9 +514,10 @@ impl Engine {
         };
         match req.cmd.as_str() {
             "search" => (
-                self.search_response(&req.query, req.limit, req.deep, req.all),
+                self.search_response(&req.query, req.limit, req.offset, req.deep, req.all),
                 false,
             ),
+            "recent" => (self.recent_response(req.limit), false),
             "stats" => (
                 index::stats_json(&index::stats(&self.db_path)),
                 false,

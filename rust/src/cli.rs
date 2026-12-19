@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::index;
 use crate::json;
-use crate::search::{search, search_all, SearchError};
+use crate::search::{search, search_all, search_window, SearchError};
 use crate::server;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -22,15 +22,18 @@ fn print_help() {
         "clingx {} —— Cling 的伴随扩展：全盘索引搜索、[内容] 搜索、文件服务器、快捷筛选热键。
 
 用法：
-  clingx search <查询…> [-n N] [--all] [--json] [--deep] [--db PATH]
+  clingx search <查询…> [-n N] [--offset N] [--all] [--json] [--deep] [--db PATH]
+                  [--content-root DIR] [--max-size SIZE] [--rg-arg ARG]
   clingx index build [--db PATH] [--root DIR …]
   clingx index stats [--db PATH] [--json]
   clingx serve [--host HOST] [--port PORT] [--token TOKEN] [--no-token] [--db PATH] [--deep]
+               [--content-root DIR] [--max-size SIZE] [--rg-arg ARG]
   clingx engine [--db PATH]          内部持久搜索进程（helper 使用；stdin/stdout 逐行 JSON）
   clingx version
 
 查询语法：模糊子序列（report）、\"字面短语\"、'字面、!排除、.pdf、ext:a;b、in:downloads、
-          folder:、file:、[内容词]、[a | b]、[!排除词]、content:词",
+          folder:、file:、[内容词]、[a | b]、[!排除词]、content:词、
+          case:/startwith:/endwith:/unique:/empty:/attrib:",
         VERSION
     );
 }
@@ -42,11 +45,15 @@ fn parse_limit(s: &str) -> Option<usize> {
 
 fn cmd_search(args: &[String]) -> i32 {
     let mut limit: usize = 200;
+    let mut offset: usize = 0;
     let mut all_results = false;
     let mut json_out = false;
     let mut deep = false;
     let mut db: Option<String> = None;
     let mut query_parts: Vec<String> = Vec::new();
+    let mut content_roots: Vec<String> = Vec::new();
+    let mut max_size: Option<String> = None;
+    let mut rg_args: Vec<String> = Vec::new();
     let mut i = 0usize;
     let mut positional_only = false;
     while i < args.len() {
@@ -72,9 +79,47 @@ fn cmd_search(args: &[String]) -> i32 {
                         }
                     }
                 }
+                "--offset" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("clingx search: --offset 需要一个数字");
+                        return 2;
+                    }
+                    match args[i].parse::<usize>() {
+                        Ok(v) => offset = v.min(1_000_000),
+                        Err(_) => {
+                            eprintln!("clingx search: 无效的偏移：{}", args[i]);
+                            return 2;
+                        }
+                    }
+                }
                 "--all" => all_results = true,
                 "--json" => json_out = true,
                 "--deep" => deep = true,
+                "--content-root" | "--deep-root" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("clingx search: {} 需要一个目录", a);
+                        return 2;
+                    }
+                    content_roots.push(args[i].clone());
+                }
+                "--max-size" | "--deep-max-size" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("clingx search: {} 需要一个大小（如 64M / 0 表示不限）", a);
+                        return 2;
+                    }
+                    max_size = Some(args[i].clone());
+                }
+                "--rg-arg" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("clingx search: --rg-arg 需要一个参数");
+                        return 2;
+                    }
+                    rg_args.push(args[i].clone());
+                }
                 "--db" => {
                     i += 1;
                     if i >= args.len() {
@@ -89,6 +134,24 @@ fn cmd_search(args: &[String]) -> i32 {
                             Some(n) => limit = n,
                             None => {
                                 eprintln!("clingx search: 无效的数字：{}", v);
+                                return 2;
+                            }
+                        }
+                    } else if let Some(v) = other.strip_prefix("--content-root=") {
+                        content_roots.push(v.to_string());
+                    } else if let Some(v) = other.strip_prefix("--deep-root=") {
+                        content_roots.push(v.to_string());
+                    } else if let Some(v) = other.strip_prefix("--max-size=") {
+                        max_size = Some(v.to_string());
+                    } else if let Some(v) = other.strip_prefix("--deep-max-size=") {
+                        max_size = Some(v.to_string());
+                    } else if let Some(v) = other.strip_prefix("--rg-arg=") {
+                        rg_args.push(v.to_string());
+                    } else if let Some(v) = other.strip_prefix("--offset=") {
+                        match v.parse::<usize>() {
+                            Ok(n) => offset = n.min(1_000_000),
+                            Err(_) => {
+                                eprintln!("clingx search: 无效的偏移：{}", v);
                                 return 2;
                             }
                         }
@@ -112,11 +175,25 @@ fn cmd_search(args: &[String]) -> i32 {
         return 2;
     }
     let text = query_parts.join(" ");
+    if !content_roots.is_empty() || max_size.is_some() || !rg_args.is_empty() {
+        deep = true;
+    }
+    if !content_roots.is_empty() {
+        std::env::set_var("CLINGX_DEEP_ROOTS", content_roots.join("\u{1e}"));
+    }
+    if let Some(ms) = max_size {
+        std::env::set_var("CLINGX_DEEP_MAX_SIZE", ms);
+    }
+    if !rg_args.is_empty() {
+        std::env::set_var("CLINGX_RG_ARGS", rg_args.join("\u{1e}"));
+    }
     if deep && !crate::content::rg_available() {
         eprintln!("提示：未找到 ripgrep（rg），--deep 内容搜索不会返回结果。可运行 brew install ripgrep 安装。");
     }
     let found = if all_results {
-        search_all(&text, db.as_deref(), deep)
+        search_all(&text, offset, db.as_deref(), deep)
+    } else if offset > 0 {
+        search_window(&text, limit, offset, db.as_deref(), deep)
     } else {
         search(&text, limit, db.as_deref(), deep)
     };
@@ -275,6 +352,9 @@ fn cmd_serve(args: &[String]) -> i32 {
     let mut no_token = false;
     let mut db: Option<String> = None;
     let mut deep = false;
+    let mut content_roots: Vec<String> = Vec::new();
+    let mut max_size: Option<String> = None;
+    let mut rg_args: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
@@ -319,6 +399,30 @@ fn cmd_serve(args: &[String]) -> i32 {
                 db = Some(args[i].clone());
             }
             "--deep" => deep = true,
+            "--content-root" | "--deep-root" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx serve: {} 需要一个目录", a);
+                    return 2;
+                }
+                content_roots.push(args[i].clone());
+            }
+            "--max-size" | "--deep-max-size" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx serve: {} 需要一个大小（如 64M / 0 表示不限）", a);
+                    return 2;
+                }
+                max_size = Some(args[i].clone());
+            }
+            "--rg-arg" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx serve: --rg-arg 需要一个参数");
+                    return 2;
+                }
+                rg_args.push(args[i].clone());
+            }
             other => {
                 if let Some(v) = other.strip_prefix("--host=") {
                     host = v.to_string();
@@ -334,6 +438,16 @@ fn cmd_serve(args: &[String]) -> i32 {
                     token = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--db=") {
                     db = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--content-root=") {
+                    content_roots.push(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--deep-root=") {
+                    content_roots.push(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--max-size=") {
+                    max_size = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--deep-max-size=") {
+                    max_size = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--rg-arg=") {
+                    rg_args.push(v.to_string());
                 } else {
                     eprintln!("clingx serve: 未知选项：{}", other);
                     return 2;
@@ -341,6 +455,18 @@ fn cmd_serve(args: &[String]) -> i32 {
             }
         }
         i += 1;
+    }
+    if !content_roots.is_empty() || max_size.is_some() || !rg_args.is_empty() {
+        deep = true;
+    }
+    if !content_roots.is_empty() {
+        std::env::set_var("CLINGX_DEEP_ROOTS", content_roots.join("\u{1e}"));
+    }
+    if let Some(ms) = max_size {
+        std::env::set_var("CLINGX_DEEP_MAX_SIZE", ms);
+    }
+    if !rg_args.is_empty() {
+        std::env::set_var("CLINGX_RG_ARGS", rg_args.join("\u{1e}"));
     }
     server::serve(&host, port, db, token, no_token, deep)
 }

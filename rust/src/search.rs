@@ -117,6 +117,55 @@ fn in_dirs_match(path: &str, dirs: &[String]) -> bool {
     false
 }
 
+fn fuzzy_match_case_sensitive(term: &str, text: &str) -> bool {
+    let mut it = text.chars();
+    for ch in term.chars() {
+        let mut found = false;
+        for x in it.by_ref() {
+            if x == ch {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn path_is_hidden(p: &str) -> bool {
+    p.split('/').any(|c| {
+        !c.is_empty() && c != "." && c != ".." && c.starts_with('.')
+    })
+}
+
+fn dupe_count(ctx: &EvalCtx, mode: DupeMode, i: usize) -> Option<u32> {
+    let idx = ctx.idx;
+    let d = ctx.dupes;
+    match mode {
+        DupeMode::NameSizeTime => {
+            let mt = idx.mtime(i).floor() as i64;
+            let h = hash_default(idx.name_lower(i), idx.size(i), mt);
+            d.get(DupeMode::NameSizeTime)
+                .and_then(|t| t.find(h, |rep| same_default(idx, rep as usize, i)))
+                .map(|raw| raw & SLOT_COUNT_MASK)
+        }
+        DupeMode::Name => {
+            let h = hash_name(idx.name_lower(i));
+            d.get(DupeMode::Name)
+                .and_then(|t| t.find(h, |rep| same_name(idx, rep as usize, i)))
+                .map(|raw| raw & SLOT_COUNT_MASK)
+        }
+        DupeMode::Size => {
+            let h = hash_size(idx.size(i));
+            d.get(DupeMode::Size)
+                .and_then(|t| t.find(h, |rep| same_size(idx, rep as usize, i)))
+                .map(|raw| raw & SLOT_COUNT_MASK)
+        }
+    }
+}
+
 fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -382,11 +431,11 @@ struct EvalCtx<'a> {
     dupes: &'a DupeCache,
 }
 
-fn eval_atom(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool) -> Option<i64> {
+fn eval_atom(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool, cs: bool) -> Option<i64> {
     let idx = ctx.idx;
     match node {
         MatchNode::NameContains(s) => {
-            let name = idx.name_lower(i);
+            let name = if cs { idx.name(i) } else { idx.name_lower(i) };
             if name.contains(s.as_str()) {
                 if scoring {
                     let w = if name == s.as_str() {
@@ -405,28 +454,56 @@ fn eval_atom(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool) -> Option
             }
         }
         MatchNode::NameExact(s) => {
-            if idx.name_lower(i) == s.as_str() {
+            let name = if cs { idx.name(i) } else { idx.name_lower(i) };
+            if name == s.as_str() {
                 Some(0)
             } else {
                 None
             }
         }
         MatchNode::NameGlob(pat) => {
-            if glob_match(pat, idx.name_lower(i)) {
+            let name = if cs { idx.name(i) } else { idx.name_lower(i) };
+            if glob_match(pat, name) {
                 Some(if scoring { 3 } else { 0 })
             } else {
                 None
             }
         }
+        MatchNode::NameStartsWith(prefix) => {
+            let name = if cs { idx.name(i) } else { idx.name_lower(i) };
+            if name.starts_with(prefix.as_str()) {
+                Some(if scoring { 1 } else { 0 })
+            } else {
+                None
+            }
+        }
+        MatchNode::NameEndsWith(suffix) => {
+            let name = if cs { idx.name(i) } else { idx.name_lower(i) };
+            if name.ends_with(suffix.as_str()) {
+                Some(if scoring { 2 } else { 0 })
+            } else {
+                None
+            }
+        }
         MatchNode::Fuzzy(term) => {
-            if fuzzy_match(term, idx.name_lower(i)) {
+            let hit = if cs {
+                fuzzy_match_case_sensitive(term, idx.name(i))
+            } else {
+                fuzzy_match(term, idx.name_lower(i))
+            };
+            if hit {
                 Some(if scoring { 4 } else { 0 })
             } else {
                 None
             }
         }
         MatchNode::PathContains(s) => {
-            if contains_ci(idx.path(i), s) {
+            let hit = if cs {
+                idx.path(i).contains(s.as_str())
+            } else {
+                contains_ci(idx.path(i), s)
+            };
+            if hit {
                 Some(0)
             } else {
                 None
@@ -434,7 +511,9 @@ fn eval_atom(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool) -> Option
         }
         MatchNode::PathGlob(pat) => {
             let path = idx.path(i);
-            let hit = if path.is_ascii() {
+            let hit = if cs {
+                glob_match(pat, path)
+            } else if path.is_ascii() {
                 glob_match_ci(pat, path)
             } else {
                 glob_match(pat, &path.to_lowercase())
@@ -495,6 +574,8 @@ fn eval_atom(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool) -> Option
         MatchNode::Regex { re, on_path } => {
             let text = if *on_path {
                 idx.path(i)
+            } else if cs {
+                idx.name(i)
             } else {
                 idx.name_lower(i)
             };
@@ -504,36 +585,68 @@ fn eval_atom(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool) -> Option
                 None
             }
         }
-        MatchNode::Dupe(mode) => {
-            if idx.is_dir(i) {
-                return None;
-            }
-            let d = ctx.dupes;
-            let dup = match mode {
-                DupeMode::NameSizeTime => {
-                    let mt = idx.mtime(i).floor() as i64;
-                    d.get(DupeMode::NameSizeTime).map_or(false, |t| {
-                        let h = hash_default(idx.name_lower(i), idx.size(i), mt);
-                        t.find(h, |rep| same_default(idx, rep as usize, i))
-                            .map_or(false, |raw| (raw & SLOT_COUNT_MASK) > 1)
-                    })
-                }
-                DupeMode::Name => d.get(DupeMode::Name).map_or(false, |t| {
-                    let h = hash_name(idx.name_lower(i));
-                    t.find(h, |rep| same_name(idx, rep as usize, i))
-                        .map_or(false, |raw| (raw & SLOT_COUNT_MASK) > 1)
-                }),
-                DupeMode::Size => d.get(DupeMode::Size).map_or(false, |t| {
-                    let h = hash_size(idx.size(i));
-                    t.find(h, |rep| same_size(idx, rep as usize, i))
-                        .map_or(false, |raw| (raw & SLOT_COUNT_MASK) > 1)
-                }),
+        MatchNode::RegexFancy { re, on_path } => {
+            let text = if *on_path {
+                idx.path(i)
+            } else if cs {
+                idx.name(i)
+            } else {
+                idx.name_lower(i)
             };
-            if dup {
+            if re.is_match(text).unwrap_or(false) {
                 Some(0)
             } else {
                 None
             }
+        }
+        MatchNode::Dupe(mode) => {
+            if idx.is_dir(i) {
+                return None;
+            }
+            if dupe_count(ctx, *mode, i).map_or(false, |c| c > 1) {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        MatchNode::Unique(mode) => {
+            if idx.is_dir(i) {
+                return None;
+            }
+            if dupe_count(ctx, *mode, i).map_or(false, |c| c <= 1) {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        MatchNode::Empty => {
+            if idx.is_dir(i) {
+                if !idx.dir_has_children(i) {
+                    Some(0)
+                } else {
+                    None
+                }
+            } else if idx.size(i) == 0 {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        MatchNode::Attrib {
+            require_dir,
+            require_hidden,
+        } => {
+            if let Some(req) = require_dir {
+                if idx.is_dir(i) != *req {
+                    return None;
+                }
+            }
+            if let Some(req) = require_hidden {
+                if path_is_hidden(idx.path(i)) != *req {
+                    return None;
+                }
+            }
+            Some(0)
         }
         MatchNode::InDirs(dirs) => {
             if in_dirs_match(idx.path(i), dirs) {
@@ -551,19 +664,19 @@ fn eval_atom(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool) -> Option
     }
 }
 
-fn eval_node(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool) -> Option<i64> {
+fn eval_node(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool, cs: bool) -> Option<i64> {
     match node {
         MatchNode::And(children) => {
             let mut total = 0i64;
             for child in children {
-                total += eval_node(child, ctx, i, scoring)?;
+                total += eval_node(child, ctx, i, scoring, cs)?;
             }
             Some(total)
         }
         MatchNode::Or(children) => {
             let mut best: Option<i64> = None;
             for child in children {
-                if let Some(s) = eval_node(child, ctx, i, scoring) {
+                if let Some(s) = eval_node(child, ctx, i, scoring, cs) {
                     best = Some(match best {
                         None => s,
                         Some(b) => b.min(s),
@@ -573,18 +686,19 @@ fn eval_node(node: &MatchNode, ctx: &EvalCtx, i: usize, scoring: bool) -> Option
             best
         }
         MatchNode::Not(child) => {
-            if eval_node(child, ctx, i, false).is_none() {
+            if eval_node(child, ctx, i, false, cs).is_none() {
                 Some(0)
             } else {
                 None
             }
         }
-        atom => eval_atom(atom, ctx, i, scoring),
+        MatchNode::CaseSensitive(child) => eval_node(child, ctx, i, scoring, true),
+        atom => eval_atom(atom, ctx, i, scoring, cs),
     }
 }
 
 fn eval_entry(ctx: &EvalCtx, i: usize) -> Option<(i64, u8, usize)> {
-    let score = eval_node(ctx.ast, ctx, i, true)?;
+    let score = eval_node(ctx.ast, ctx, i, true, false)?;
     let path = ctx.idx.path(i);
     let tier = tier_for(path, ctx.home_prefix);
     let name = ctx.idx.name_lower(i);
@@ -854,6 +968,7 @@ fn ranges_for(q: &Query, idx: &Index) -> Vec<(usize, usize)> {
 
 /// 在已打开的索引上执行搜索；内容查询会同步跑 mdfind/rg。持久引擎调用这个入口，
 /// 单次 CLI 的 `search()` 也走这里，保证二者结果完全一致。
+#[allow(dead_code)]
 pub fn execute_search(
     text: &str,
     limit: usize,
@@ -861,24 +976,131 @@ pub fn execute_search(
     idx: &Index,
     dupe_cache: &mut DupeCache,
 ) -> SearchResult {
-    let started = Instant::now();
-    execute_search_with_started(text, normalize_limit(limit), deep, idx, dupe_cache, started)
+    execute_search_offset(text, limit, 0, deep, idx, dupe_cache)
 }
 
-/// 不截断：返回全部匹配项（total == count）。
-pub fn execute_search_all(
+/// 分页窗口：返回排序后的第 offset 条开始的 limit 条；total 仍是全部匹配数。
+pub fn execute_search_offset(
     text: &str,
+    limit: usize,
+    offset: usize,
     deep: bool,
     idx: &Index,
     dupe_cache: &mut DupeCache,
 ) -> SearchResult {
     let started = Instant::now();
-    execute_search_with_started(text, Limit::All, deep, idx, dupe_cache, started)
+    execute_search_with_started(
+        text,
+        normalize_limit(limit),
+        offset,
+        deep,
+        idx,
+        dupe_cache,
+        started,
+    )
+}
+
+/// 最近修改的文件：空查询时给首屏展示真实结果，按 mtime 降序、路径升序。
+/// total 等于返回条数（不是全盘文件数），避免触发分页/自动拉全。
+pub fn recent_files(limit: usize, idx: &Index) -> SearchResult {
+    let started = Instant::now();
+    let limit = if limit == 0 { 200 } else { limit };
+    struct RecentKey {
+        mtime: f64,
+        path: String,
+        idx: usize,
+    }
+    impl PartialEq for RecentKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other) == Ordering::Equal
+        }
+    }
+    impl Eq for RecentKey {}
+    impl PartialOrd for RecentKey {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for RecentKey {
+        fn cmp(&self, other: &Self) -> Ordering {
+            // 堆顶保留“最差”的保留项：更旧的时间更大；同时间更大的路径更大。
+            other
+                .mtime
+                .partial_cmp(&self.mtime)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| self.path.as_bytes().cmp(other.path.as_bytes()))
+                .then_with(|| self.idx.cmp(&other.idx))
+        }
+    }
+    let mut heap: BinaryHeap<RecentKey> = BinaryHeap::with_capacity(limit + 1);
+    for i in 0..idx.count() {
+        if idx.is_dir(i) {
+            continue;
+        }
+        let p = idx.path(i);
+        // 最近文件首屏不展示 .DS_Store、隐藏目录里的缓存等，避免第一眼像垃圾列表。
+        if path_is_hidden(p) {
+            continue;
+        }
+        let path = p.to_string();
+        let key = RecentKey {
+            mtime: idx.mtime(i),
+            path,
+            idx: i,
+        };
+        if heap.len() < limit {
+            heap.push(key);
+        } else if let Some(worst) = heap.peek() {
+            if key < *worst {
+                heap.pop();
+                heap.push(key);
+            }
+        }
+    }
+    let mut items: Vec<RecentKey> = heap.into_vec();
+    items.sort_by(|a, b| {
+        b.mtime
+            .partial_cmp(&a.mtime)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.path.as_bytes().cmp(b.path.as_bytes()))
+    });
+    let results: Vec<ResultRow> = items
+        .into_iter()
+        .map(|k| ResultRow {
+            path: idx.path(k.idx).to_string(),
+            name: idx.name(k.idx).to_string(),
+            is_dir: false,
+            size: idx.size(k.idx),
+            mtime: k.mtime,
+        })
+        .collect();
+    let count = results.len();
+    SearchResult {
+        query: String::new(),
+        count,
+        total: count,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        results,
+        warnings: Vec::new(),
+    }
+}
+
+/// 不截断：从 offset 起返回全部匹配项，total 仍为全部匹配数。
+pub fn execute_search_all(
+    text: &str,
+    offset: usize,
+    deep: bool,
+    idx: &Index,
+    dupe_cache: &mut DupeCache,
+) -> SearchResult {
+    let started = Instant::now();
+    execute_search_with_started(text, Limit::All, offset, deep, idx, dupe_cache, started)
 }
 
 fn execute_search_with_started(
     text: &str,
     limit: Limit,
+    offset: usize,
     deep: bool,
     idx: &Index,
     dupe_cache: &mut DupeCache,
@@ -928,7 +1150,11 @@ fn execute_search_with_started(
         dupes: dupe_cache,
     };
 
-    let (items, total_matches): (Vec<HeapItem>, usize) = if let Some(cs) = &candidates {
+    let effective_limit = match limit {
+        Limit::Top(n) => Limit::Top(n.saturating_add(offset)),
+        Limit::All => Limit::All,
+    };
+    let (mut items, total_matches): (Vec<HeapItem>, usize) = if let Some(cs) = &candidates {
         if cs.is_empty() {
             (Vec::new(), 0)
         } else if !q.has_name_filters() || cs.len() <= 50_000 {
@@ -948,18 +1174,25 @@ fn execute_search_with_started(
             }
             items.sort();
             let matched = items.len();
-            if let Limit::Top(n) = limit {
+            if let Limit::Top(n) = effective_limit {
                 items.truncate(n);
             }
             (items, matched)
         } else {
             let ranges = ranges_for(&q, idx);
-            scan_ranges(&ctx, &ranges, limit)
+            scan_ranges(&ctx, &ranges, effective_limit)
         }
     } else {
         let ranges = ranges_for(&q, idx);
-        scan_ranges(&ctx, &ranges, limit)
+        scan_ranges(&ctx, &ranges, effective_limit)
     };
+    if offset > 0 {
+        if offset >= items.len() {
+            items.clear();
+        } else {
+            items = items.split_off(offset);
+        }
+    }
 
     let results: Vec<ResultRow> = items
         .iter()
@@ -988,6 +1221,7 @@ fn execute_search_with_started(
 fn search_mode(
     text: &str,
     limit: Limit,
+    offset: usize,
     db: Option<&str>,
     deep: bool,
 ) -> Result<SearchResult, SearchError> {
@@ -1003,6 +1237,7 @@ fn search_mode(
     Ok(execute_search_with_started(
         text,
         limit,
+        offset,
         deep,
         &idx,
         &mut dupe_cache,
@@ -1016,10 +1251,26 @@ pub fn search(
     db: Option<&str>,
     deep: bool,
 ) -> Result<SearchResult, SearchError> {
-    search_mode(text, normalize_limit(limit), db, deep)
+    search_mode(text, normalize_limit(limit), 0, db, deep)
 }
 
-/// 不截断：返回全部匹配项。
-pub fn search_all(text: &str, db: Option<&str>, deep: bool) -> Result<SearchResult, SearchError> {
-    search_mode(text, Limit::All, db, deep)
+/// 分页窗口：返回第 offset 条起的 limit 条，total 仍为全部匹配数。
+pub fn search_window(
+    text: &str,
+    limit: usize,
+    offset: usize,
+    db: Option<&str>,
+    deep: bool,
+) -> Result<SearchResult, SearchError> {
+    search_mode(text, normalize_limit(limit), offset, db, deep)
+}
+
+/// 不截断：从 offset 起返回全部匹配项。
+pub fn search_all(
+    text: &str,
+    offset: usize,
+    db: Option<&str>,
+    deep: bool,
+) -> Result<SearchResult, SearchError> {
+    search_mode(text, Limit::All, offset, db, deep)
 }

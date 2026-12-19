@@ -5,13 +5,15 @@
 //! - 空格 = AND，`|` = OR，`!` = NOT，`<...>` = 分组，`"..."` = 字面短语
 //! - 普通词 = 名称子串匹配（大小写不敏感）；含 `*` / `?` 时整名通配
 //! - 词里含 `/` 或 `\` = 匹配完整路径（子串；含通配符时整路径通配）
-//! - 函数：ext: file: folder: type: size: dm:/datemodified: path: wfn: content: in: fuzzy:
-//! - 未支持的 Everything 函数（dc: da: regex: case: 等）产生警告并永不匹配
+//! - 函数：ext: file: folder: type: size: dm:/dc:/da: regex: dupe:/sizedupe:/unique:
+//!   case:/nocase: startwith: endwith: empty: attrib: path: wfn: content: in: fuzzy:
+//! - 未支持的 Everything 函数（runcount: nopath: parent: 等）产生警告并永不匹配
 
 use std::env;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fancy_regex::Regex as FancyRegex;
 use regex::{Regex, RegexBuilder};
 
 #[derive(Debug, Clone, Default)]
@@ -46,7 +48,10 @@ pub enum MatchNode {
     NameContains(String),
     NameExact(String),
     NameGlob(String),
+    NameStartsWith(String),
+    NameEndsWith(String),
     Fuzzy(String),
+    CaseSensitive(Box<MatchNode>),
     PathContains(String),
     PathGlob(String),
     Ext(Vec<String>),
@@ -57,7 +62,11 @@ pub enum MatchNode {
     DateCreated(TimeRange),
     DateAccessed(TimeRange),
     Regex { re: Regex, on_path: bool },
+    RegexFancy { re: FancyRegex, on_path: bool },
     Dupe(DupeMode),
+    Unique(DupeMode),
+    Empty,
+    Attrib { require_dir: Option<bool>, require_hidden: Option<bool> },
     InDirs(Vec<String>),
     Content(usize),
     Never,
@@ -85,7 +94,7 @@ fn is_empty_and(node: &MatchNode) -> bool {
 fn has_name_filter_node(node: &MatchNode) -> bool {
     match node {
         MatchNode::And(c) | MatchNode::Or(c) => c.iter().any(has_name_filter_node),
-        MatchNode::Not(c) => has_name_filter_node(c),
+        MatchNode::Not(c) | MatchNode::CaseSensitive(c) => has_name_filter_node(c),
         MatchNode::Content(_) | MatchNode::InDirs(_) => false,
         _ => true,
     }
@@ -168,8 +177,8 @@ impl Query {
                         walk(child, out);
                     }
                 }
-                MatchNode::Not(c) => walk(c, out),
-                MatchNode::Dupe(m) => {
+                MatchNode::Not(c) | MatchNode::CaseSensitive(c) => walk(c, out),
+                MatchNode::Dupe(m) | MatchNode::Unique(m) => {
                     if !out.contains(m) {
                         out.push(*m);
                     }
@@ -186,7 +195,7 @@ impl Query {
         fn walk(node: &MatchNode) -> bool {
             match node {
                 MatchNode::And(c) | MatchNode::Or(c) => c.iter().any(walk),
-                MatchNode::Not(c) => walk(c),
+                MatchNode::Not(c) | MatchNode::CaseSensitive(c) => walk(c),
                 MatchNode::DateCreated(_) | MatchNode::DateAccessed(_) => true,
                 _ => false,
             }
@@ -228,6 +237,34 @@ enum Tok {
     GroupClose,
     Or,
     Not,
+}
+
+fn token_allows_angle(chars: &[char], start: usize) -> bool {
+    let n = chars.len();
+    let mut k = start;
+    loop {
+        let mut name = String::new();
+        while k < n && name.len() < 12 && chars[k].is_ascii_alphanumeric() {
+            name.push(chars[k]);
+            k += 1;
+        }
+        if k >= n || chars[k] != ':' {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "size" | "dm" | "datemodified" | "dc" | "datecreated" | "da" | "dateaccessed"
+                | "regex" | "path" | "wfn" | "startwith" | "endwith"
+        ) {
+            return true;
+        }
+        if matches!(lower.as_str(), "case" | "nocase") {
+            k += 1;
+            continue;
+        }
+        return false;
+    }
 }
 
 fn tokenize(text: &str) -> Vec<Tok> {
@@ -293,20 +330,7 @@ fn tokenize(text: &str) -> Vec<Tok> {
         }
         // 普通词：遇到空白或 < > | 结束；引号内空白保留，引号本身留在词里。
         // size:/dm:/datemodified: 的参数允许以 < > 开头（比较符），不当作分组符。
-        let allow_angle = {
-            let mut k = i;
-            let mut name = String::new();
-            while k < n && name.len() < 12 && chars[k].is_ascii_alphanumeric() {
-                name.push(chars[k]);
-                k += 1;
-            }
-            k < n
-                && chars[k] == ':'
-                && matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "size" | "dm" | "datemodified" | "dc" | "datecreated" | "da" | "dateaccessed"
-                )
-        };
+        let allow_angle = token_allows_angle(&chars, i);
         let mut buf = String::new();
         let mut in_quotes = false;
         while i < n {
@@ -833,24 +857,46 @@ fn path_glob_pattern(normalized_lower: &str) -> String {
     }
 }
 
-fn classify_term(raw_in: &str, allow_wildcards: bool) -> MatchNode {
+fn apply_case(node: MatchNode, case_sensitive: bool) -> MatchNode {
+    if case_sensitive && !is_empty_and(&node) {
+        MatchNode::CaseSensitive(Box::new(node))
+    } else {
+        node
+    }
+}
+
+fn classify_term(raw_in: &str, allow_wildcards: bool, case_sensitive: bool) -> MatchNode {
     let raw = unquote(raw_in);
     if raw.is_empty() {
         return MatchNode::And(Vec::new());
     }
-    let lowered = raw.to_lowercase();
-    if lowered.contains('/') || lowered.contains('\\') {
-        let norm = normalize_path_term(raw);
+    let node = if raw.contains('/') || raw.contains('\\') {
+        let norm = if case_sensitive {
+            raw.replace('\\', "/")
+        } else {
+            normalize_path_term(raw)
+        };
         if allow_wildcards && has_wildcard(&norm) {
             MatchNode::PathGlob(path_glob_pattern(&norm))
         } else {
             MatchNode::PathContains(norm)
         }
-    } else if allow_wildcards && has_wildcard(&lowered) {
-        MatchNode::NameGlob(lowered)
+    } else if allow_wildcards && has_wildcard(raw) {
+        let pat = if case_sensitive {
+            raw.to_string()
+        } else {
+            raw.to_lowercase()
+        };
+        MatchNode::NameGlob(pat)
     } else {
-        MatchNode::NameContains(lowered)
-    }
+        let text = if case_sensitive {
+            raw.to_string()
+        } else {
+            raw.to_lowercase()
+        };
+        MatchNode::NameContains(text)
+    };
+    apply_case(node, case_sensitive)
 }
 
 fn arg_is_quoted(arg: &str) -> bool {
@@ -858,17 +904,16 @@ fn arg_is_quoted(arg: &str) -> bool {
     a.len() >= 2 && a.starts_with('"') && a.ends_with('"')
 }
 
-fn arg_term(arg: &str) -> MatchNode {
+fn arg_term(arg: &str, case_sensitive: bool) -> MatchNode {
     if arg_is_quoted(arg) {
-        classify_term(arg, false)
+        classify_term(arg, false, case_sensitive)
     } else {
-        classify_term(arg, true)
+        classify_term(arg, true, case_sensitive)
     }
 }
 
 const UNSUPPORTED_FUNCS: &[&str] = &[
-    "case", "nocase", "unique", "distinct", "empty", "attrib", "runcount",
-    "startwith", "endwith", "nopath", "parent", "child", "depth", "len",
+    "runcount", "nopath", "parent", "child", "depth", "len",
 ];
 
 fn known_func(prefix: &str) -> bool {
@@ -878,13 +923,49 @@ fn known_func(prefix: &str) -> bool {
             | "dm" | "datemodified" | "dc" | "datecreated" | "da" | "dateaccessed"
             | "path" | "wfn" | "content" | "in" | "fuzzy"
             | "regex" | "dupe" | "sizedupe"
+            | "case" | "nocase" | "unique" | "distinct" | "empty" | "attrib"
+            | "startwith" | "endwith"
     ) || UNSUPPORTED_FUNCS.contains(&prefix)
+}
+
+fn parse_attrib(arg: &str) -> Option<(Option<bool>, Option<bool>)> {
+    let mut require_dir: Option<bool> = None;
+    let mut require_hidden: Option<bool> = None;
+    let mut neg = false;
+    let mut saw = false;
+    for ch in arg.trim().to_lowercase().chars() {
+        match ch {
+            ' ' | ',' | ';' => {
+                neg = false;
+            }
+            '!' | '-' => {
+                neg = !neg;
+            }
+            'd' => {
+                require_dir = Some(!neg);
+                saw = true;
+                neg = false;
+            }
+            'h' => {
+                require_hidden = Some(!neg);
+                saw = true;
+                neg = false;
+            }
+            _ => return None,
+        }
+    }
+    if saw {
+        Some((require_dir, require_hidden))
+    } else {
+        None
+    }
 }
 
 struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
     query: &'a mut Query,
+    case_sensitive: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -971,7 +1052,7 @@ impl<'a> Parser<'a> {
 
     fn parse_primary(&mut self) -> MatchNode {
         match self.next() {
-            Some(Tok::Quoted(s)) => classify_term(&s, false),
+            Some(Tok::Quoted(s)) => classify_term(&s, false, self.case_sensitive),
             Some(Tok::Word(w)) => self.word_node(&w),
             Some(Tok::Bracket(inner)) => self.bracket_node(&inner),
             Some(Tok::GroupOpen) => {
@@ -1030,22 +1111,59 @@ impl<'a> Parser<'a> {
 
     fn word_node(&mut self, w: &str) -> MatchNode {
         if let Some(rest) = w.strip_prefix('\'') {
-            let term = rest.to_lowercase();
-            if term.is_empty() {
+            if rest.is_empty() {
                 return MatchNode::And(Vec::new());
             }
-            return MatchNode::NameContains(term);
+            let term = if self.case_sensitive {
+                rest.to_string()
+            } else {
+                rest.to_lowercase()
+            };
+            return apply_case(MatchNode::NameContains(term), self.case_sensitive);
         }
         let colon = match w.find(':') {
             Some(c) if c > 0 => c,
-            _ => return classify_term(w, true),
+            _ => return classify_term(w, true, self.case_sensitive),
         };
         let prefix = w[..colon].to_lowercase();
         if !known_func(&prefix) {
-            return classify_term(w, true);
+            return classify_term(w, true, self.case_sensitive);
         }
         let arg = &w[colon + 1..];
         match prefix.as_str() {
+            "case" | "nocase" => {
+                let cs = prefix == "case";
+                self.case_sensitive = cs;
+                if arg.is_empty() {
+                    MatchNode::And(Vec::new())
+                } else if let Some(c) = arg.find(':') {
+                    let sub = arg[..c].to_lowercase();
+                    if c > 0 && known_func(&sub) {
+                        self.word_node(arg)
+                    } else {
+                        classify_term(arg, true, cs)
+                    }
+                } else {
+                    classify_term(arg, true, cs)
+                }
+            }
+            "startwith" | "endwith" => {
+                let a = unquote(arg);
+                if a.is_empty() {
+                    return MatchNode::And(Vec::new());
+                }
+                let text = if self.case_sensitive {
+                    a.to_string()
+                } else {
+                    a.to_lowercase()
+                };
+                let node = if prefix == "startwith" {
+                    MatchNode::NameStartsWith(text)
+                } else {
+                    MatchNode::NameEndsWith(text)
+                };
+                apply_case(node, self.case_sensitive)
+            }
             "in" => {
                 let mut dirs: Vec<String> = Vec::new();
                 for part in unquote(arg).split(',') {
@@ -1082,7 +1200,7 @@ impl<'a> Parser<'a> {
             "folder" | "folders" => {
                 let mut items = vec![MatchNode::DirsOnly];
                 if !arg.is_empty() {
-                    let n = arg_term(arg);
+                    let n = arg_term(arg, self.case_sensitive);
                     if !is_empty_and(&n) {
                         items.push(n);
                     }
@@ -1092,7 +1210,7 @@ impl<'a> Parser<'a> {
             "file" | "files" => {
                 let mut items = vec![MatchNode::FilesOnly];
                 if !arg.is_empty() {
-                    let n = arg_term(arg);
+                    let n = arg_term(arg, self.case_sensitive);
                     if !is_empty_and(&n) {
                         items.push(n);
                     }
@@ -1114,30 +1232,44 @@ impl<'a> Parser<'a> {
                 if a.is_empty() {
                     return MatchNode::And(Vec::new());
                 }
-                let norm = normalize_path_term(a);
-                if has_wildcard(&norm) {
+                let norm = if self.case_sensitive {
+                    a.replace('\\', "/")
+                } else {
+                    normalize_path_term(a)
+                };
+                let node = if has_wildcard(&norm) {
                     MatchNode::PathGlob(path_glob_pattern(&norm))
                 } else {
                     MatchNode::PathContains(norm)
-                }
+                };
+                apply_case(node, self.case_sensitive)
             }
             "wfn" => {
-                let a = unquote(arg).to_lowercase();
+                let a = if self.case_sensitive {
+                    unquote(arg).to_string()
+                } else {
+                    unquote(arg).to_lowercase()
+                };
                 if a.is_empty() {
                     return MatchNode::And(Vec::new());
                 }
-                if has_wildcard(&a) {
+                let node = if has_wildcard(&a) {
                     MatchNode::NameGlob(a)
                 } else {
                     MatchNode::NameExact(a)
-                }
+                };
+                apply_case(node, self.case_sensitive)
             }
             "fuzzy" => {
-                let a = unquote(arg).to_lowercase();
+                let a = if self.case_sensitive {
+                    unquote(arg).to_string()
+                } else {
+                    unquote(arg).to_lowercase()
+                };
                 if a.is_empty() {
                     return MatchNode::And(Vec::new());
                 }
-                MatchNode::Fuzzy(a)
+                apply_case(MatchNode::Fuzzy(a), self.case_sensitive)
             }
             "size" => match parse_size(unquote(arg)) {
                 Some(r) => MatchNode::Size(r),
@@ -1172,15 +1304,31 @@ impl<'a> Parser<'a> {
                 if pat.is_empty() {
                     return MatchNode::And(Vec::new());
                 }
-                match RegexBuilder::new(pat).case_insensitive(true).build() {
-                    Ok(re) => MatchNode::Regex {
-                        re,
-                        on_path: pat.contains('/'),
-                    },
-                    Err(_) => {
-                        self.warn(format!("无法解析 regex: {}", pat));
-                        MatchNode::Never
+                let ci = !self.case_sensitive;
+                match RegexBuilder::new(pat).case_insensitive(ci).build() {
+                    Ok(re) => {
+                        let node = MatchNode::Regex {
+                            re,
+                            on_path: pat.contains('/'),
+                        };
+                        apply_case(node, self.case_sensitive)
                     }
+                    Err(_) => match fancy_regex::RegexBuilder::new(pat)
+                        .case_insensitive(ci)
+                        .build()
+                    {
+                        Ok(re) => {
+                            let node = MatchNode::RegexFancy {
+                                re,
+                                on_path: pat.contains('/'),
+                            };
+                            apply_case(node, self.case_sensitive)
+                        }
+                        Err(_) => {
+                            self.warn(format!("无法解析 regex: {}", pat));
+                            MatchNode::Never
+                        }
+                    },
                 }
             }
             "dupe" => {
@@ -1195,6 +1343,29 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            "unique" | "distinct" => {
+                let a = unquote(arg).trim().to_lowercase();
+                match a.as_str() {
+                    "" => MatchNode::Unique(DupeMode::NameSizeTime),
+                    "name" => MatchNode::Unique(DupeMode::Name),
+                    "size" => MatchNode::Unique(DupeMode::Size),
+                    _ => {
+                        self.warn(format!("不支持的 {}: 参数 {}（支持 name / size）", prefix, a));
+                        MatchNode::Never
+                    }
+                }
+            }
+            "empty" => MatchNode::Empty,
+            "attrib" => match parse_attrib(arg) {
+                Some((require_dir, require_hidden)) => MatchNode::Attrib {
+                    require_dir,
+                    require_hidden,
+                },
+                None => {
+                    self.warn(format!("不支持的 attrib: {}（支持 d / h，可用 ! 取反）", arg));
+                    MatchNode::Never
+                }
+            },
             "sizedupe" => MatchNode::Dupe(DupeMode::Size),
             other => {
                 self.warn(format!("不支持函数 {}:", other));
@@ -1219,6 +1390,7 @@ pub fn parse_query(text: &str) -> Query {
         toks,
         pos: 0,
         query: &mut query,
+        case_sensitive: false,
     };
     let mut ast = p.parse_or();
     while p.pos < p.toks.len() {

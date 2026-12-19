@@ -16,19 +16,24 @@ from . import content
 from .index import connect, db_path
 from .query import (
     And,
+    Attrib,
+    CaseSensitive,
     Content,
     DateAccessed,
     DateCreated,
     DateMod,
     DirsOnly,
     Dupe,
+    Empty,
     Ext,
     FilesOnly,
     Fuzzy,
     InDirs,
     NameContains,
+    NameEndsWith,
     NameExact,
     NameGlob,
+    NameStartsWith,
     Never,
     Not,
     Or,
@@ -37,6 +42,7 @@ from .query import (
     Query,
     RegexPattern,
     Size,
+    Unique,
     fuzzy_subsequence,
     glob_fuzzy,
     glob_match,
@@ -59,12 +65,30 @@ def _has_times(conn: sqlite3.Connection) -> bool:
 
 
 class _Ctx:
-    __slots__ = ("content_sets", "dupe", "has_times")
+    __slots__ = ("content_sets", "dupe", "has_times", "conn", "_empty_cache")
 
-    def __init__(self, content_sets, dupe, has_times):
+    def __init__(self, content_sets, dupe, has_times, conn=None):
         self.content_sets = content_sets
         self.dupe = dupe
         self.has_times = has_times
+        self.conn = conn
+        self._empty_cache: dict[str, bool] = {}
+
+    def dir_has_children(self, path: str) -> bool:
+        cached = self._empty_cache.get(path)
+        if cached is not None:
+            return cached
+        prefix = "/" if path == "/" else path + "/"
+        has = False
+        if self.conn is not None:
+            row = self.conn.execute(
+                "SELECT path FROM files WHERE path > ? ORDER BY path LIMIT 1", (prefix,)
+            ).fetchone()
+            if row is not None:
+                nxt = row[0]
+                has = nxt.startswith(prefix) and len(nxt) > len(path)
+        self._empty_cache[path] = has
+        return has
 
 
 class IndexMissing(Exception):
@@ -118,11 +142,15 @@ def _normalize_path(path: str) -> str:
 
 # MARK: - AST 求值（与 Rust 逐字镜像）
 
-def _eval_node(node, row, ctx: _Ctx, scoring: bool):
+def _path_is_hidden(path: str) -> bool:
+    return any(c and c not in (".", "..") and c.startswith(".") for c in path.split("/"))
+
+
+def _eval_node(node, row, ctx: _Ctx, scoring: bool, cs: bool = False):
     if isinstance(node, And):
         total = 0
         for child in node.children:
-            s = _eval_node(child, row, ctx, scoring)
+            s = _eval_node(child, row, ctx, scoring, cs)
             if s is None:
                 return None
             total += s
@@ -130,14 +158,16 @@ def _eval_node(node, row, ctx: _Ctx, scoring: bool):
     if isinstance(node, Or):
         best = None
         for child in node.children:
-            s = _eval_node(child, row, ctx, scoring)
+            s = _eval_node(child, row, ctx, scoring, cs)
             if s is not None and (best is None or s < best):
                 best = s
         return best
     if isinstance(node, Not):
-        return 0 if _eval_node(node.child, row, ctx, False) is None else None
+        return 0 if _eval_node(node.child, row, ctx, False, cs) is None else None
+    if isinstance(node, CaseSensitive):
+        return _eval_node(node.child, row, ctx, scoring, True)
+    name = row["name"] if cs else row["name_lower"]
     if isinstance(node, NameContains):
-        name = row["name_lower"]
         if node.text not in name:
             return None
         if not scoring:
@@ -148,19 +178,25 @@ def _eval_node(node, row, ctx: _Ctx, scoring: bool):
             return 1
         return 2
     if isinstance(node, NameExact):
-        return 0 if row["name_lower"] == node.text else None
+        return 0 if name == node.text else None
     if isinstance(node, NameGlob):
-        if glob_match(node.pattern, row["name_lower"]):
+        if glob_match(node.pattern, name):
             return 3 if scoring else 0
         return None
+    if isinstance(node, NameStartsWith):
+        return (1 if scoring else 0) if name.startswith(node.text) else None
+    if isinstance(node, NameEndsWith):
+        return (2 if scoring else 0) if name.endswith(node.text) else None
     if isinstance(node, Fuzzy):
-        if fuzzy_subsequence(node.term, row["name_lower"]):
+        if fuzzy_subsequence(node.term, name):
             return 4 if scoring else 0
         return None
     if isinstance(node, PathContains):
-        return 0 if node.text in row["path"].lower() else None
+        text = row["path"] if cs else row["path"].lower()
+        return 0 if node.text in text else None
     if isinstance(node, PathGlob):
-        return 0 if glob_match(node.pattern, row["path"].lower()) else None
+        text = row["path"] if cs else row["path"].lower()
+        return 0 if glob_match(node.pattern, text) else None
     if isinstance(node, Ext):
         if row["is_dir"] or row["ext"] not in node.extensions:
             return None
@@ -194,7 +230,7 @@ def _eval_node(node, row, ctx: _Ctx, scoring: bool):
             return 0
         return None
     if isinstance(node, RegexPattern):
-        text = row["path"] if node.on_path else row["name_lower"]
+        text = row["path"] if node.on_path else name
         if node.compiled is not None and node.compiled.search(text):
             return 0
         return None
@@ -211,6 +247,31 @@ def _eval_node(node, row, ctx: _Ctx, scoring: bool):
         else:
             key = row["size"]
         return 0 if counts.get(key, 0) > 1 else None
+    if isinstance(node, Unique):
+        if row["is_dir"]:
+            return None
+        counts = ctx.dupe.get(node.mode)
+        if not counts:
+            return None
+        if node.mode == "default":
+            key = (row["name_lower"], row["size"], math.floor(row["mtime"]))
+        elif node.mode == "name":
+            key = row["name_lower"]
+        else:
+            key = row["size"]
+        count = counts.get(key)
+        return 0 if count is not None and count <= 1 else None
+    if isinstance(node, Empty):
+        if row["is_dir"]:
+            return 0 if not ctx.dir_has_children(row["path"]) else None
+        return 0 if row["size"] == 0 else None
+    if isinstance(node, Attrib):
+        if node.require_dir is not None and bool(row["is_dir"]) != node.require_dir:
+            return None
+        if node.require_hidden is not None:
+            if _path_is_hidden(row["path"]) != node.require_hidden:
+                return None
+        return 0
     if isinstance(node, InDirs):
         path = row["path"]
         for d in node.dirs:
@@ -231,11 +292,11 @@ def _eval_node(node, row, ctx: _Ctx, scoring: bool):
 
 # MARK: - SQL 预筛（pushdown 必须返回必要条件）
 
-def _pushdown(node, has_times=True):
+def _pushdown(node, has_times=True, cs=False):
     if isinstance(node, And):
         parts, params = [], []
         for child in node.children:
-            r = _pushdown(child, has_times)
+            r = _pushdown(child, has_times, cs)
             if r is not None:
                 parts.append("(" + r[0] + ")")
                 params.extend(r[1])
@@ -247,7 +308,7 @@ def _pushdown(node, has_times=True):
             return "0", []
         parts, params = [], []
         for child in node.children:
-            r = _pushdown(child, has_times)
+            r = _pushdown(child, has_times, cs)
             if r is None:
                 return None
             parts.append("(" + r[0] + ")")
@@ -255,19 +316,39 @@ def _pushdown(node, has_times=True):
         return " OR ".join(parts), params
     if isinstance(node, Not):
         return None
+    if isinstance(node, CaseSensitive):
+        return _pushdown(node.child, has_times, True)
     if isinstance(node, NameContains):
+        if cs:
+            return "instr(name, ?) > 0", [node.text]
         return "name_lower LIKE ? ESCAPE '\\'", ["%" + like_escape(node.text) + "%"]
     if isinstance(node, NameExact):
-        return "name_lower = ?", [node.text]
+        return ("name = ?" if cs else "name_lower = ?"), [node.text]
     if isinstance(node, NameGlob):
+        if cs:
+            return "name GLOB ?", [_sql_glob_pattern(node.pattern)]
         return "name_lower GLOB ?", [_sql_glob_pattern(node.pattern)]
+    if isinstance(node, NameStartsWith):
+        if cs:
+            return "substr(name, 1, length(?)) = ?", [node.text, node.text]
+        return "name_lower LIKE ? ESCAPE '\\'", [like_escape(node.text) + "%"]
+    if isinstance(node, NameEndsWith):
+        if cs:
+            return "substr(name, length(name) - length(?) + 1) = ?", [node.text, node.text]
+        return "name_lower LIKE ? ESCAPE '\\'", ["%" + like_escape(node.text)]
     if isinstance(node, Fuzzy):
+        if cs:
+            return "name GLOB ?", [glob_fuzzy(node.term)]
         return "name_lower GLOB ?", [glob_fuzzy(node.term)]
     if isinstance(node, PathContains):
+        if cs:
+            return "instr(path, ?) > 0", [node.text]
         if not node.text.isascii():
             return None
         return "path LIKE ? ESCAPE '\\'", ["%" + like_escape(node.text) + "%"]
     if isinstance(node, PathGlob):
+        if cs:
+            return "path GLOB ?", [_sql_glob_pattern(node.pattern)]
         if not node.pattern.isascii():
             return None
         return "lower(path) GLOB ?", [_sql_glob_pattern(node.pattern)]
@@ -316,6 +397,20 @@ def _pushdown(node, has_times=True):
             parts.append("path GLOB ?")
             params.append(_path_glob_prefix(d))
         return "(" + " OR ".join(parts) + ")", params
+    if isinstance(node, Empty):
+        return "(is_dir=1 OR size=0)", []
+    if isinstance(node, Attrib):
+        if node.require_hidden is not None:
+            return None
+        if node.require_dir is not None:
+            return "is_dir = ?", [1 if node.require_dir else 0]
+        return "1=1", []
+    if isinstance(node, RegexPattern):
+        if cs:
+            return None
+        if node.on_path:
+            return "path REGEXP ?", [node.pattern]
+        return "name_lower REGEXP ?", [node.pattern]
     if isinstance(node, Content):
         return None
     if isinstance(node, Never):
@@ -326,7 +421,7 @@ def _pushdown(node, has_times=True):
 def _ranked_rows(rows, query: Query, ctx: _Ctx):
     home = _home_prefix()
     for row in rows:
-        score = _eval_node(query.ast, row, ctx, True)
+        score = _eval_node(query.ast, row, ctx, True, False)
         if score is None:
             continue
         path = row["path"]
@@ -393,14 +488,18 @@ def _row_to_result(row) -> dict:
     }
 
 
-def _top_items(ranked: list, limit: int | None):
+def _top_items(ranked: list, limit: int | None, offset: int = 0):
+    offset = max(0, offset)
     if limit is None:
-        return sorted(ranked)
-    return heapq.nsmallest(limit, ranked)
+        return sorted(ranked)[offset:]
+    if offset == 0:
+        return heapq.nsmallest(limit, ranked)
+    return heapq.nsmallest(limit + offset, ranked)[offset:]
 
 
 def _search_with_index(conn: sqlite3.Connection, query: Query, limit: int | None,
-                       content_sets: list[set[str]], ctx: _Ctx) -> tuple[list, int]:
+                       content_sets: list[set[str]], ctx: _Ctx,
+                       offset: int = 0) -> tuple[list, int]:
     columns = _row_columns(ctx.has_times)
     candidates = _required_candidates(query, content_sets)
     if candidates is not None:
@@ -410,7 +509,7 @@ def _search_with_index(conn: sqlite3.Connection, query: Query, limit: int | None
             rows = _fetch_by_paths(conn, sorted(candidates), columns)
             ranked = list(_ranked_rows(rows, query, ctx))
             total = len(ranked)
-            items = _top_items(ranked, limit)
+            items = _top_items(ranked, limit, offset)
             return [it[4] for it in items], total
 
     sql = f"SELECT {columns} FROM files"
@@ -422,16 +521,18 @@ def _search_with_index(conn: sqlite3.Connection, query: Query, limit: int | None
     cursor = conn.execute(sql, params)
     ranked = list(_ranked_rows(cursor, query, ctx))
     total = len(ranked)
-    items = _top_items(ranked, limit)
+    items = _top_items(ranked, limit, offset)
     return [it[4] for it in items], total
 
 
 def search(text: str, limit: int | None = 200, db: str | None = None, deep: bool = False,
-           roots: list[str] | None = None, with_index: bool = True) -> dict:
+           roots: list[str] | None = None, with_index: bool = True,
+           offset: int = 0) -> dict:
     started = time.perf_counter()
     query = parse_query(text)
     if limit is not None and limit <= 0:
         limit = 200
+    offset = min(max(0, offset), 1_000_000)
 
     content_sets: list[set[str]] = []
     if query.has_content:
@@ -453,8 +554,8 @@ def search(text: str, limit: int | None = 200, db: str | None = None, deep: bool
             if w not in warnings:
                 warnings.append(w)
         dupe_maps = _build_dupe_maps(conn, query.dupe_modes())
-        ctx = _Ctx(content_sets, dupe_maps, has_times)
-        rows, total = _search_with_index(conn, query, limit, content_sets, ctx)
+        ctx = _Ctx(content_sets, dupe_maps, has_times, conn)
+        rows, total = _search_with_index(conn, query, limit, content_sets, ctx, offset)
     finally:
         conn.close()
 

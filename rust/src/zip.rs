@@ -1,8 +1,10 @@
-//! 极简 ZIP 写入器（STORED，无压缩，支持 UTF-8 文件名），无外部依赖。
+//! 极简 ZIP 写入器（DEFLATE 压缩，UTF-8 文件名），无外部 crate 依赖。
+//! 压缩使用 macOS 自带的 zlib（系统库 libz）。
 
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -73,13 +75,137 @@ fn dos_datetime(secs: f64) -> (u16, u16) {
     (time, date)
 }
 
+#[repr(C)]
+struct ZStream {
+    next_in: *const u8,
+    avail_in: c_uint,
+    total_in: c_ulong,
+    next_out: *mut u8,
+    avail_out: c_uint,
+    total_out: c_ulong,
+    msg: *const c_char,
+    state: *mut c_void,
+    zalloc: *mut c_void,
+    zfree: *mut c_void,
+    opaque: *mut c_void,
+    data_type: c_int,
+    adler: c_ulong,
+    reserved: c_ulong,
+}
+
+#[link(name = "z")]
+extern "C" {
+    fn zlibVersion() -> *const c_char;
+    fn deflateInit2_(
+        strm: *mut ZStream,
+        level: c_int,
+        method: c_int,
+        window_bits: c_int,
+        mem_level: c_int,
+        strategy: c_int,
+        version: *const c_char,
+        stream_size: c_int,
+    ) -> c_int;
+    fn deflate(strm: *mut ZStream, flush: c_int) -> c_int;
+    fn deflateEnd(strm: *mut ZStream) -> c_int;
+}
+
 struct EntryMeta {
     name: Vec<u8>,
     crc: u32,
     size: u64,
+    compressed: u64,
     offset: u32,
     time: u16,
     date: u16,
+}
+
+/// 把 `src` 以 raw DEFLATE（level 1）写入 `f`，返回 (crc, 压缩后字节数, 读取字节数)。
+fn write_deflated(
+    f: &mut File,
+    pos: &mut u64,
+    src: &mut File,
+) -> io::Result<(u32, u64, u64)> {
+    let mut z: ZStream = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        deflateInit2_(
+            &mut z,
+            1,
+            8,    // Z_DEFLATED
+            -15,  // raw deflate
+            8,    // Z_DEFAULT_MEMLEVEL
+            0,    // Z_DEFAULT_STRATEGY
+            zlibVersion(),
+            std::mem::size_of::<ZStream>() as c_int,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("zlib 初始化失败：{rc}"),
+        ));
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut read_total: u64 = 0;
+    let mut written: u64 = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut out = vec![0u8; 256 * 1024];
+    let finish = |z: &mut ZStream, out: &mut [u8], f: &mut File, pos: &mut u64, written: &mut u64| -> io::Result<bool> {
+        loop {
+            z.next_out = out.as_mut_ptr();
+            z.avail_out = out.len() as c_uint;
+            let rc = unsafe { deflate(z, 4) }; // Z_FINISH
+            let produced = out.len() - z.avail_out as usize;
+            if produced > 0 {
+                write_count(f, pos, &out[..produced])?;
+                *written += produced as u64;
+            }
+            if rc == 1 {
+                return Ok(true); // Z_STREAM_END
+            }
+            if rc != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("zlib 压缩失败：{rc}"),
+                ));
+            }
+        }
+    };
+    let result = (|| -> io::Result<()> {
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            crc = crc32_update(crc, &buf[..n]);
+            read_total += n as u64;
+            z.next_in = buf.as_ptr();
+            z.avail_in = n as c_uint;
+            while z.avail_in > 0 {
+                z.next_out = out.as_mut_ptr();
+                z.avail_out = out.len() as c_uint;
+                let rc = unsafe { deflate(&mut z, 0) }; // Z_NO_FLUSH
+                if rc != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("zlib 压缩失败：{rc}"),
+                    ));
+                }
+                let produced = out.len() - z.avail_out as usize;
+                if produced > 0 {
+                    write_count(f, pos, &out[..produced])?;
+                    written += produced as u64;
+                }
+            }
+        }
+        finish(&mut z, &mut out, f, pos, &mut written)?;
+        Ok(())
+    })();
+    unsafe {
+        deflateEnd(&mut z);
+    }
+    result?;
+    Ok((crc ^ 0xFFFF_FFFF, written, read_total))
 }
 
 fn write_count(f: &mut File, pos: &mut u64, data: &[u8]) -> io::Result<()> {
@@ -178,7 +304,7 @@ pub fn build_zip(paths: &[String]) -> Result<(PathBuf, u64), String> {
             lh.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
             lh.extend_from_slice(&20u16.to_le_bytes());
             lh.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 文件名
-            lh.extend_from_slice(&0u16.to_le_bytes()); // STORED
+            lh.extend_from_slice(&8u16.to_le_bytes()); // DEFLATED
             lh.extend_from_slice(&dtime.to_le_bytes());
             lh.extend_from_slice(&ddate.to_le_bytes());
             lh.extend_from_slice(&0u32.to_le_bytes());
@@ -189,30 +315,21 @@ pub fn build_zip(paths: &[String]) -> Result<(PathBuf, u64), String> {
             lh.extend_from_slice(&name_bytes);
             write_count(&mut f, &mut pos, &lh).map_err(|e| e.to_string())?;
 
-            let mut crc = 0xFFFF_FFFFu32;
-            let mut written: u64 = 0;
-            let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                let n = match src.read(&mut buf) {
-                    Ok(n) => n,
-                    Err(e) => return Err(format!("读取失败：{e}")),
-                };
-                if n == 0 {
-                    break;
-                }
-                crc = crc32_update(crc, &buf[..n]);
-                write_count(&mut f, &mut pos, &buf[..n]).map_err(|e| e.to_string())?;
-                written += n as u64;
-            }
-            if written != size {
+            let (crc_final, compressed, read_total) = match write_deflated(&mut f, &mut pos, &mut src) {
+                Ok(v) => v,
+                Err(e) => return Err(format!("压缩失败：{e}")),
+            };
+            if read_total != size {
                 return Err("文件在打包过程中发生变化".to_string());
             }
-            let crc_final = crc ^ 0xFFFF_FFFF;
+            if compressed > u32::MAX as u64 {
+                return Err("压缩后文件过大".to_string());
+            }
             f.seek(SeekFrom::Start(offset as u64 + 14))
                 .map_err(|e| e.to_string())?;
             let mut patch = Vec::with_capacity(12);
             patch.extend_from_slice(&crc_final.to_le_bytes());
-            patch.extend_from_slice(&(size as u32).to_le_bytes());
+            patch.extend_from_slice(&(compressed as u32).to_le_bytes());
             patch.extend_from_slice(&(size as u32).to_le_bytes());
             f.write_all(&patch).map_err(|e| e.to_string())?;
             f.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
@@ -222,6 +339,7 @@ pub fn build_zip(paths: &[String]) -> Result<(PathBuf, u64), String> {
                 name: name_bytes,
                 crc: crc_final,
                 size,
+                compressed,
                 offset,
                 time: dtime,
                 date: ddate,
@@ -236,11 +354,11 @@ pub fn build_zip(paths: &[String]) -> Result<(PathBuf, u64), String> {
             ch.extend_from_slice(&20u16.to_le_bytes());
             ch.extend_from_slice(&20u16.to_le_bytes());
             ch.extend_from_slice(&0x0800u16.to_le_bytes());
-            ch.extend_from_slice(&0u16.to_le_bytes());
+            ch.extend_from_slice(&8u16.to_le_bytes()); // DEFLATED
             ch.extend_from_slice(&e.time.to_le_bytes());
             ch.extend_from_slice(&e.date.to_le_bytes());
             ch.extend_from_slice(&e.crc.to_le_bytes());
-            ch.extend_from_slice(&(e.size as u32).to_le_bytes());
+            ch.extend_from_slice(&(e.compressed as u32).to_le_bytes());
             ch.extend_from_slice(&(e.size as u32).to_le_bytes());
             ch.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
             ch.extend_from_slice(&0u16.to_le_bytes());

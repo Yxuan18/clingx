@@ -48,7 +48,7 @@ def _leaves(node, out):
     elif hasattr(node, "children"):
         for c in node.children:
             _leaves(c, out)
-    elif isinstance(node, Not):
+    elif hasattr(node, "child"):
         out.append(node)
         _leaves(node.child, out)
     else:
@@ -118,6 +118,45 @@ class QueryTests(unittest.TestCase):
         self.assertTrue(any("无法解析 regex: (" in w for w in q.warnings))
         self.assertTrue(any("不支持的 dupe: 参数 bogus" in w for w in q.warnings))
 
+    def test_new_everything_functions_parse(self):
+        from clingx.query import (
+            Attrib,
+            CaseSensitive,
+            Empty,
+            NameEndsWith,
+            NameStartsWith,
+            Unique,
+        )
+
+        q = parse_query("case:foo")
+        leaves = []
+        _leaves(q.ast, leaves)
+        self.assertIn(CaseSensitive(child=NameContains("foo")), leaves)
+
+        q = parse_query("startwith:pre endwith:.md empty: unique:name attrib:h")
+        leaves = []
+        _leaves(q.ast, leaves)
+        self.assertIn(NameStartsWith(text="pre"), leaves)
+        self.assertIn(NameEndsWith(text=".md"), leaves)
+        self.assertIn(Empty(), leaves)
+        self.assertIn(Unique(mode="name"), leaves)
+        self.assertIn(Attrib(require_dir=None, require_hidden=True), leaves)
+
+        q = parse_query("case:startwith:Start")
+        leaves = []
+        _leaves(q.ast, leaves)
+        self.assertIn(CaseSensitive(child=NameStartsWith(text="Start")), leaves)
+
+        q = parse_query("nocase:FOO startwith:ba")
+        leaves = []
+        _leaves(q.ast, leaves)
+        self.assertNotIn(CaseSensitive(child=NameContains("foo")), leaves)
+        self.assertIn(NameStartsWith(text="ba"), leaves)
+
+        q = parse_query("attrib:r unique:bogus")
+        self.assertTrue(any("不支持的 attrib: r" in w for w in q.warnings))
+        self.assertTrue(any("不支持的 unique: 参数 bogus" in w for w in q.warnings))
+
     def test_date_functions_parse(self):
         q = parse_query("dc:today da:>=2026-01-01")
         leaves = []
@@ -179,6 +218,24 @@ class FixtureBase(unittest.TestCase):
 
 
 class IndexSearchTests(FixtureBase):
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root 忽略目录权限")
+    def test_rebuild_preserves_unreadable_subtree(self):
+        secret = os.path.join(self.base, "Secret")
+        os.makedirs(secret)
+        with open(os.path.join(secret, "inside.txt"), "w", encoding="utf-8") as fh:
+            fh.write("hidden\n")
+        index.build_index(self.db, roots=[self.base])
+        self.assertEqual(self.names(search("inside", db=self.db)), ["inside.txt"])
+        with open(os.path.join(self.base, "visible2.txt"), "w", encoding="utf-8") as fh:
+            fh.write("visible\n")
+        os.chmod(secret, 0)
+        try:
+            index.build_index(self.db, roots=[self.base])
+            self.assertIn("inside.txt", self.names(search("inside", db=self.db)))
+            self.assertEqual(self.names(search("visible2", db=self.db)), ["visible2.txt"])
+        finally:
+            os.chmod(secret, 0o700)
+
     def test_index_counts(self):
         info = index.stats(self.db)
         self.assertTrue(info["exists"])
@@ -240,8 +297,23 @@ class IndexSearchTests(FixtureBase):
         self.assertEqual(res["count"], 0)
         self.assertTrue(any("无法解析 regex: (" in w for w in res.get("warnings", [])))
         res = search("regex:(?=cve)", db=self.db)
-        self.assertEqual(res["count"], 0)
-        self.assertTrue(res.get("warnings"))
+        self.assertEqual(set(self.names(res)), {"CVE-2026-1234.pcap", "CVE-2026-5678.pcap"})
+        self.assertNotIn("warnings", res)
+
+    def test_regex_lookaround_and_backref(self):
+        root = os.path.join(self.base, "Rx")
+        os.makedirs(root)
+        for name in ("abc-abc.txt", "abc-def.txt", "note2026.md"):
+            with open(os.path.join(root, name), "w", encoding="utf-8") as fh:
+                fh.write("x\n")
+        db = os.path.join(self.base, "rx.sqlite")
+        index.build_index(db, roots=[root])
+        res = search(r"regex:^([a-z]+)-\1\.txt$", db=db)
+        self.assertEqual(self.names(res), ["abc-abc.txt"])
+        res = search(r"regex:(?<=note)2026", db=db)
+        self.assertEqual(self.names(res), ["note2026.md"])
+        res = search(r"regex:note(?!2025)", db=db)
+        self.assertEqual(self.names(res), ["note2026.md"])
 
     def test_dupe_search(self):
         # dupe: 的重复判定是全索引范围的，in: 只过滤结果
@@ -313,6 +385,72 @@ class IndexSearchTests(FixtureBase):
         self.assertEqual(self.names(res), ["old.txt"])
         self.assertNotIn("warnings", res)
 
+    def test_case_startswith_endswith(self):
+        res = search("case:Cling", db=self.db)
+        self.assertEqual(self.names(res), ["Cling Notes.md"])
+        res = search("case:CLING", db=self.db)
+        self.assertEqual(self.names(res), [])
+        res = search("nocase:Cling", db=self.db)
+        self.assertEqual(set(self.names(res)), {"Cling Notes.md", "clinging-guide.txt"})
+        res = search("startwith:report", db=self.db)
+        self.assertEqual(self.names(res), ["report_2026.pdf"])
+        res = search("endwith:.pcap", db=self.db)
+        self.assertEqual(set(self.names(res)), {"CVE-2026-1234.pcap", "CVE-2026-5678.pcap"})
+        res = search("case:startwith:CVE", db=self.db)
+        self.assertEqual(set(self.names(res)), {"CVE-2026-1234.pcap", "CVE-2026-5678.pcap"})
+        res = search("case:startwith:cve", db=self.db)
+        self.assertEqual(self.names(res), [])
+        res = search("case:endwith:.PCAP", db=self.db)
+        self.assertEqual(self.names(res), [])
+        res = search("case:regex:^CVE", db=self.db)
+        self.assertEqual(set(self.names(res)), {"CVE-2026-1234.pcap", "CVE-2026-5678.pcap"})
+        res = search("case:regex:^cve", db=self.db)
+        self.assertEqual(self.names(res), [])
+
+    def test_empty_unique_attrib(self):
+        root = os.path.join(self.base, "Special")
+        os.makedirs(os.path.join(root, "empty_dir"))
+        os.makedirs(os.path.join(root, "full_dir"))
+        os.makedirs(os.path.join(root, "A"))
+        os.makedirs(os.path.join(root, "B"))
+        os.makedirs(os.path.join(root, "foo"))
+        files = {
+            os.path.join(root, "zero.txt"): "",
+            os.path.join(root, "nonempty.txt"): "x",
+            os.path.join(root, ".hidden"): "x",
+            os.path.join(root, "full_dir", "child.txt"): "x",
+            os.path.join(root, "A", "x.txt"): "same",
+            os.path.join(root, "B", "x.txt"): "same",
+            os.path.join(root, "foo", "foo_inner.txt"): "x",
+            os.path.join(root, "foo.txt"): "x",
+        }
+        for path, text in files.items():
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        db = os.path.join(self.base, "special.sqlite")
+        index.build_index(db, roots=[root])
+        res = search("empty:", db=db)
+        self.assertEqual(set(self.names(res)), {"zero.txt", "empty_dir"})
+        res = search("empty: folder:", db=db)
+        self.assertEqual(self.names(res), ["empty_dir"])
+        res = search("unique:name", db=db)
+        names = set(self.names(res))
+        self.assertIn("nonempty.txt", names)
+        self.assertIn("child.txt", names)
+        self.assertNotIn("x.txt", names)
+        res = search("attrib:h", db=db)
+        self.assertEqual(self.names(res), [".hidden"])
+        res = search("attrib:!h", db=db)
+        self.assertNotIn(".hidden", self.names(res))
+        self.assertIn("nonempty.txt", self.names(res))
+        res = search("attrib:d", db=db)
+        self.assertIn("empty_dir", self.names(res))
+        self.assertIn("full_dir", self.names(res))
+        self.assertNotIn("nonempty.txt", self.names(res))
+        res = search("attrib:r", db=db)
+        self.assertEqual(res["count"], 0)
+        self.assertTrue(any("不支持的 attrib: r" in w for w in res.get("warnings", [])))
+
     def test_extension_and_exclude(self):
         res = search(".pdf !draft", db=self.db)
         self.assertEqual(self.names(res), ["report_2026.pdf"])
@@ -376,6 +514,32 @@ class ContentTests(FixtureBase):
     def test_name_and_content_combined(self):
         res = search(f"report in:{self.docs} [beta]", db=self.db, deep=True)
         self.assertEqual(self.names(res), ["final report.txt"])
+
+    def test_deep_options_env(self):
+        keys = ("CLINGX_DEEP_MAX_SIZE", "CLINGX_DEEP_ROOTS", "CLINGX_RG_ARGS")
+        old = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ["CLINGX_DEEP_MAX_SIZE"] = "1"
+            res = search(f"in:{self.docs} [alpha]", db=self.db, deep=True)
+            self.assertEqual(res["count"], 0)
+            os.environ.pop("CLINGX_DEEP_MAX_SIZE", None)
+
+            os.environ["CLINGX_RG_ARGS"] = "--glob\n*.md"
+            res = search(f"in:{self.docs} [beta]", db=self.db, deep=True)
+            self.assertEqual(self.names(res), ["Cling Notes.md"])
+            os.environ.pop("CLINGX_RG_ARGS", None)
+
+            os.environ["CLINGX_DEEP_ROOTS"] = self.docs
+            res = search("[alpha]", db=self.db, deep=True)
+            names = set(self.names(res))
+            self.assertEqual(names, {"clinging-guide.txt", "report_2026.pdf",
+                                     "budget.xlsx", "final report.txt"})
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     def test_spotlight_expression(self):
         q = parse_query('x [alpha beta | "gamma delta"] [!old]')
@@ -494,6 +658,7 @@ class ServerTests(FixtureBase):
             names = set(zf.namelist())
             self.assertEqual(names, {"clinging-guide.txt", "report_2026.pdf"})
             self.assertEqual(zf.read("clinging-guide.txt"), b"alpha beta gamma\n")
+            self.assertTrue(all(i.compress_type == zipfile.ZIP_DEFLATED for i in zf.infolist()))
         status, _, _ = self.post("/api/zip", body, {"Content-Type": "application/json"})
         self.assertEqual(status, 403)
 

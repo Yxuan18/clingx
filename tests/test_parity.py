@@ -85,23 +85,31 @@ class ParityBase(unittest.TestCase):
         self.dbtmp.cleanup()
         self.tmp.cleanup()
 
-    def run_search(self, binary, db, query, limit=200, deep=False, env=None, all_results=False):
+    def run_search(self, binary, db, query, limit=200, deep=False, env=None, all_results=False,
+                   offset=0, extra_args=None):
         args = [binary, "search", query, "--db", db, "--json"]
         if all_results:
             args.append("--all")
-        elif limit != 200:
-            args += ["-n", str(limit)]
+        else:
+            if limit != 200:
+                args += ["-n", str(limit)]
+        if offset:
+            args += ["--offset", str(offset)]
         if deep:
             args.append("--deep")
+        if extra_args:
+            args += list(extra_args)
         if binary == PY_BIN:
             args = [sys.executable] + args
         proc = subprocess.run(args, capture_output=True, text=True, env=env)
         self.assertEqual(proc.returncode, 0, f"{binary} {query!r}: {proc.stderr}")
         return json.loads(proc.stdout)
 
-    def assert_same(self, query, limit=200, deep=False, all_results=False):
-        a = self.run_search(PY_BIN, self.py_db, query, limit, deep, all_results=all_results)
-        b = self.run_search(RUST_BIN, self.rs_db, query, limit, deep, all_results=all_results)
+    def assert_same(self, query, limit=200, deep=False, all_results=False, offset=0):
+        a = self.run_search(PY_BIN, self.py_db, query, limit, deep, all_results=all_results,
+                            offset=offset)
+        b = self.run_search(RUST_BIN, self.rs_db, query, limit, deep, all_results=all_results,
+                            offset=offset)
         self.assertEqual(
             [r["path"] for r in a["results"]],
             [r["path"] for r in b["results"]],
@@ -121,6 +129,34 @@ class ParityBase(unittest.TestCase):
 
 
 class ParitySearchTests(ParityBase):
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root 忽略目录权限")
+    def test_unreadable_directory_reuse(self):
+        secret = os.path.join(self.base, "Secret")
+        os.makedirs(secret)
+        with open(os.path.join(secret, "inside.txt"), "w", encoding="utf-8") as fh:
+            fh.write("hidden\n")
+        builds = [
+            ([sys.executable, PY_BIN, "index", "build", "--db", self.py_db, "--root", self.base], self.py_db),
+            ([RUST_BIN, "index", "build", "--db", self.rs_db, "--root", self.base], self.rs_db),
+        ]
+        for args, _ in builds:
+            proc = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(os.path.join(self.base, "visible2.txt"), "w", encoding="utf-8") as fh:
+            fh.write("visible\n")
+        os.chmod(secret, 0)
+        try:
+            for args, _ in builds:
+                proc = subprocess.run(args, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            for binary, db in ((PY_BIN, self.py_db), (RUST_BIN, self.rs_db)):
+                res = self.run_search(binary, db, "inside")
+                self.assertEqual([r["name"] for r in res["results"]], ["inside.txt"])
+                res = self.run_search(binary, db, "visible2")
+                self.assertEqual([r["name"] for r in res["results"]], ["visible2.txt"])
+        finally:
+            os.chmod(secret, 0o700)
+
     def test_name_queries(self):
         queries = [
             "clg",
@@ -144,6 +180,22 @@ class ParitySearchTests(ParityBase):
             with self.subTest(q=q):
                 self.assert_same(q)
 
+    def test_empty_directory_with_sibling_prefix(self):
+        folder = os.path.join(self.docs, "foo")
+        os.makedirs(folder)
+        for path in (os.path.join(folder, "child.txt"), os.path.join(self.docs, "foo.txt")):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("x\n")
+        os.makedirs(os.path.join(self.docs, "really_empty"))
+        for args in (
+            [sys.executable, PY_BIN, "index", "build", "--db", self.py_db, "--root", self.base],
+            [RUST_BIN, "index", "build", "--db", self.rs_db, "--root", self.base],
+        ):
+            proc = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = self.assert_same("empty: folder:")
+        self.assertEqual([r["name"] for r in res["results"]], ["really_empty"])
+
     def test_limit_and_empty(self):
         self.assert_same("clg", limit=1)
         self.assert_same("clg", limit=2)
@@ -158,10 +210,78 @@ class ParitySearchTests(ParityBase):
         self.assertEqual(full["count"], full["total"])
         self.assertEqual(full["total"], capped["total"])
         self.assertGreater(full["count"], 2)
+        page = self.assert_same("", all_results=True, offset=2)
+        self.assertEqual(page["count"], full["count"] - 2)
+        self.assertEqual(page["total"], full["total"])
+        self.assertEqual([r["path"] for r in page["results"]],
+                         [r["path"] for r in full["results"][2:]])
         for q in ("e", "dupe:", "中文"):
             with self.subTest(q=q):
                 self.assert_same(q, limit=1)
                 self.assert_same(q, all_results=True)
+
+    def test_offset_pagination(self):
+        full = self.assert_same("", all_results=True)
+        self.assertGreater(full["total"], 5)
+        for offset in (0, 1, 2, 5, full["total"] + 3):
+            with self.subTest(offset=offset):
+                a = self.run_search(PY_BIN, self.py_db, "", limit=3, offset=offset)
+                b = self.run_search(RUST_BIN, self.rs_db, "", limit=3, offset=offset)
+                expected = [r["path"] for r in full["results"][offset:offset + 3]]
+                self.assertEqual([r["path"] for r in a["results"]], expected)
+                self.assertEqual([r["path"] for r in b["results"]], expected)
+                self.assertEqual(a["total"], full["total"])
+                self.assertEqual(b["total"], full["total"])
+                self.assertEqual(a["count"], b["count"])
+
+    def test_content_options_cli(self):
+        # --content-root 启用 deep 并限定根目录
+        a = self.run_search(PY_BIN, self.py_db, "[alpha]", deep=True,
+                            extra_args=["--content-root", self.docs])
+        b = self.run_search(RUST_BIN, self.rs_db, "[alpha]", deep=True,
+                            extra_args=["--content-root", self.docs])
+        self.assertEqual([r["path"] for r in a["results"]], [r["path"] for r in b["results"]])
+        self.assertTrue(any(r["path"].startswith(self.docs) for r in b["results"]))
+        # --max-size 限制文件大小
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [alpha]", deep=True,
+                            extra_args=["--max-size", "1"])
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [alpha]", deep=True,
+                            extra_args=["--max-size", "1"])
+        self.assertEqual(a["count"], 0)
+        self.assertEqual(b["count"], 0)
+        # --rg-arg 透传 ripgrep 参数
+        extra = ["--rg-arg", "--glob", "--rg-arg", "*.md"]
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        self.assertEqual([r["name"] for r in a["results"]], ["Cling Notes.md"])
+        self.assertEqual([r["name"] for r in b["results"]], ["Cling Notes.md"])
+
+    def test_regex_lookaround_and_backref_parity(self):
+        root = os.path.join(self.base, "Rx")
+        os.makedirs(root, exist_ok=True)
+        for name in ("abc-abc.txt", "abc-def.txt", "note2026.md"):
+            with open(os.path.join(root, name), "w", encoding="utf-8") as fh:
+                fh.write("x\n")
+        r1 = subprocess.run(
+            [sys.executable, PY_BIN, "index", "build", "--db", self.py_db, "--root", self.base],
+            capture_output=True, text=True)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = subprocess.run(
+            [RUST_BIN, "index", "build", "--db", self.rs_db, "--root", self.base],
+            capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        for q in (
+            r"regex:^([a-z]+)-\1\.txt$",
+            r"regex:(?<=note)2026",
+            r"regex:note(?!2025)",
+            r"regex:(?=cve)",
+            r"case:regex:(?=CVE)",
+            r"case:regex:^([a-z]+)-\1\.txt$",
+        ):
+            with self.subTest(q=q):
+                self.assert_same(q)
 
     def test_content_queries(self):
         queries = [
@@ -218,6 +338,22 @@ class ParitySearchTests(ParityBase):
             'regex:"^(cve-2026-1234|budget)"',
             "regex:(",
             "regex:(?=cve)",
+            "case:Cling",
+            "case:CLING",
+            "nocase:Cling",
+            "startwith:report",
+            "endwith:.pcap",
+            "case:startwith:CVE",
+            "case:endwith:.PCAP",
+            "empty:",
+            "unique:name",
+            "unique:",
+            "attrib:d",
+            "attrib:h",
+            "attrib:!h",
+            "attrib:r",
+            "case:regex:^CVE",
+            "case:regex:^cve",
             f"dc:{day} .pcap in:{self.sec}",
             f"dc:>{day} .pcap in:{self.sec}",
             f"da:{day} .pcap in:{self.sec}",
@@ -273,8 +409,8 @@ class ParitySearchTests(ParityBase):
             self.assertEqual(data["dirs"], 5)
             self.assertGreater(data["sizeBytes"], 0)
             self.assertIsInstance(data["builtAt"], (int, float))
-            if binary == RUST_BIN:
-                self.assertGreater(data["builtAt"], 0)
+            self.assertGreater(data["builtAt"], 0)
+            self.assertRegex(data["builtAtIso"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
             self.assertIn(self.base, data["roots"])
 
     def test_missing_stats_json(self):
@@ -413,6 +549,7 @@ class RustServerTests(ParityBase):
             self.assertEqual(names, {"clinging-guide.txt", "中文 笔记.txt"})
             self.assertEqual(zf.read("clinging-guide.txt"), b"alpha beta gamma\n")
             self.assertEqual(zf.read("中文 笔记.txt").decode("utf-8"), "alpha 中文\n")
+            self.assertTrue(all(i.compress_type == zipfile.ZIP_DEFLATED for i in zf.infolist()))
         status, _, _ = self.post("/api/zip", body, {"Content-Type": "application/json"})
         self.assertEqual(status, 403)
 
@@ -533,6 +670,24 @@ class EngineTests(ParityBase):
             capped = self.send(proc, {"cmd": "search", "query": "", "limit": 2})
             self.assertEqual(capped["count"], 2)
             self.assertEqual(capped["total"], eng_all["total"])
+            page = self.send(proc, {"cmd": "search", "query": "", "limit": 2, "offset": 1})
+            self.assertEqual([r["path"] for r in page["results"]],
+                             [r["path"] for r in eng_all["results"][1:3]])
+            self.assertEqual(page["total"], eng_all["total"])
+            all_page = self.send(proc, {"cmd": "search", "query": "", "all": True, "offset": 2})
+            self.assertEqual(all_page["count"], eng_all["count"] - 2)
+            self.assertEqual(all_page["total"], eng_all["total"])
+            self.assertEqual([r["path"] for r in all_page["results"]],
+                             [r["path"] for r in eng_all["results"][2:]])
+            # 空查询首屏：最近修改的文件，按 mtime 降序，total 等于返回条数
+            recent = self.send(proc, {"cmd": "recent", "limit": 5})
+            self.assertEqual(recent["query"], "")
+            self.assertEqual(recent["count"], len(recent["results"]))
+            self.assertEqual(recent["total"], recent["count"])
+            self.assertLessEqual(recent["count"], 5)
+            self.assertTrue(all(not r["is_dir"] for r in recent["results"]))
+            mtimes = [r["mtime"] for r in recent["results"]]
+            self.assertEqual(mtimes, sorted(mtimes, reverse=True))
             # all 字段类型错误应报错而不是崩溃
             bad_all = self.send(proc, {"cmd": "search", "query": "clg", "all": "yes"})
             self.assertFalse(bad_all["ok"])

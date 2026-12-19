@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 
@@ -60,13 +61,46 @@ def _rg_cmd() -> str | None:
     return shutil.which("rg") or ("/opt/homebrew/bin/rg" if os.path.exists("/opt/homebrew/bin/rg") else None)
 
 
+def _env_nonempty(name: str) -> str | None:
+    value = os.environ.get(name, "").strip()
+    return value or None
+
+
+def _split_env_list(value: str) -> list[str]:
+    if "\x1e" in value:
+        parts = value.split("\x1e")
+    elif "\n" in value:
+        parts = value.split("\n")
+    else:
+        parts = value.split(":")
+    return [os.path.normpath(os.path.expanduser(p.strip())) for p in parts if p.strip()]
+
+
+def _split_env_args(value: str) -> list[str]:
+    if not value:
+        return []
+    if "\x1e" in value:
+        return [p for p in value.split("\x1e") if p]
+    if "\n" in value:
+        return [p for p in value.splitlines() if p]
+    return shlex.split(value)
+
+
 def _rg_files(term: str, roots: list[str], rg: str) -> set[str]:
-    cmd = [rg, "-l", "-0", "-i", "-F", "--hidden", "--no-ignore", "--no-messages",
-           "--max-filesize", "64M", "-e", term, "--"]
+    cmd = [rg, "-l", "-0", "-i", "-F", "--hidden", "--no-ignore", "--no-messages"]
+    max_size = _env_nonempty("CLINGX_DEEP_MAX_SIZE") or "64M"
+    if max_size.lower() not in ("0", "off", "none", "unlimited"):
+        cmd += ["--max-filesize", max_size]
+    cmd += _split_env_args(os.environ.get("CLINGX_RG_ARGS", ""))
+    cmd += ["-e", term, "--"]
     if roots:
         cmd += roots
     else:
-        cmd.append(os.path.expanduser("~"))
+        env_roots = _split_env_list(os.environ.get("CLINGX_DEEP_ROOTS", ""))
+        if env_roots:
+            cmd += env_roots
+        else:
+            cmd.append(os.path.expanduser("~"))
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=600)
     except (OSError, subprocess.TimeoutExpired):

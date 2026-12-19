@@ -16,13 +16,15 @@
 //!
 //! 条目按路径字节序排序，因此按路径查找是二分查找，in: 目录过滤是连续区间。
 
-use std::collections::HashSet;
-use std::ffi::c_void;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::{c_void, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::query::normalize_path;
@@ -180,10 +182,52 @@ pub fn discover_roots(extra: &[String]) -> Vec<String> {
     roots
 }
 
-fn walk_roots(
+fn old_entry_at(old: &Index, i: usize) -> Entry {
+    Entry {
+        path: old.path(i).to_string(),
+        name_lower: old.name_lower(i).to_string(),
+        is_dir: old.is_dir(i),
+        size: old.size(i),
+        mtime: old.mtime(i),
+        atime: old.atime(i).unwrap_or(0.0),
+        btime: old.btime(i).unwrap_or(0.0),
+    }
+}
+
+fn copy_old_subtree(
+    old: &Index,
+    dir: &str,
+    skip: &HashSet<String>,
+    out: &mut Vec<Entry>,
+) {
+    let prefix = if dir == "/" {
+        "/".to_string()
+    } else {
+        format!("{}/", dir.trim_end_matches('/'))
+    };
+    let mut i = old.lower_bound_path(&prefix);
+    while i < old.count() {
+        let p = old.path(i);
+        if !p.starts_with(&prefix) {
+            break;
+        }
+        if !skip.contains(p) {
+            out.push(old_entry_at(old, i));
+        }
+        i += 1;
+    }
+}
+
+fn is_permission_denied(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::PermissionDenied)
+        || matches!(e.raw_os_error(), Some(1) | Some(13))
+}
+
+fn walk_roots_legacy(
     roots: &[String],
     skip: &HashSet<String>,
     progress: &mut dyn FnMut(u64),
+    old: Option<&Index>,
 ) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::with_capacity(1_600_000);
     for root in roots {
@@ -196,7 +240,16 @@ fn walk_roots(
         while let Some(dir) = stack.pop() {
             let rd = match fs::read_dir(&dir) {
                 Ok(r) => r,
-                Err(_) => continue,
+                Err(e) => {
+                    // 没有完全磁盘访问权限时，保留旧索引里该目录的条目，避免助手
+                    // 自动刷新把 ~/Library 等受保护目录从索引中抹掉。
+                    if let Some(old_idx) = old {
+                        if is_permission_denied(&e) {
+                            copy_old_subtree(old_idx, &dir.to_string_lossy(), skip, &mut out);
+                        }
+                    }
+                    continue;
+                }
             };
             for dent in rd {
                 let dent = match dent {
@@ -217,7 +270,14 @@ fn walk_roots(
                 }
                 let m = match dent.metadata() {
                     Ok(m) => m,
-                    Err(_) => continue,
+                    Err(_) => {
+                        if let Some(old_idx) = old {
+                            if let Some(j) = old_idx.find_by_path(&path_str) {
+                                out.push(old_entry_at(old_idx, j));
+                            }
+                        }
+                        continue;
+                    }
                 };
                 let is_dir = ft.is_dir();
                 if is_dir && m.dev() != root_dev {
@@ -253,6 +313,456 @@ fn walk_roots(
             progress(out.len() as u64);
         }
     }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 高速目录扫描：getattrlistbulk 一次系统调用批量取回目录项和元数据，
+// 再按目录分片并行遍历。失败或无权限时逐目录回退到 std 实现。
+
+#[repr(C)]
+struct AttrList {
+    bitmapcount: u16,
+    reserved: u16,
+    commonattr: u32,
+    volattr: u32,
+    dirattr: u32,
+    fileattr: u32,
+    forkattr: u32,
+}
+
+extern "C" {
+    fn getattrlistbulk(
+        dirfd: i32,
+        attrlist: *mut AttrList,
+        attr_buf: *mut c_void,
+        attr_buf_size: usize,
+        options: u64,
+    ) -> i32;
+}
+
+const ATTR_BIT_MAP_COUNT: u16 = 5;
+const ATTR_CMN_NAME: u32 = 0x0000_0001;
+const ATTR_CMN_DEVID: u32 = 0x0000_0002;
+const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+const ATTR_CMN_CRTIME: u32 = 0x0000_0200;
+const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
+const ATTR_CMN_ACCTIME: u32 = 0x0000_1000;
+const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+const VDIR: u32 = 2;
+const VLNK: u32 = 5;
+
+struct BulkEntry {
+    name: String,
+    name_os: OsString,
+    dev: u32,
+    is_dir: bool,
+    is_symlink: bool,
+    size: u64,
+    mtime: f64,
+    atime: f64,
+    btime: f64,
+}
+
+fn le_u32(buf: &[u8], off: usize) -> Option<u32> {
+    if off.checked_add(4)? > buf.len() {
+        return None;
+    }
+    Some(u32::from_le_bytes(buf[off..off + 4].try_into().ok()?))
+}
+
+fn le_i64(buf: &[u8], off: usize) -> Option<i64> {
+    if off.checked_add(8)? > buf.len() {
+        return None;
+    }
+    Some(i64::from_le_bytes(buf[off..off + 8].try_into().ok()?))
+}
+
+fn timespec_secs(buf: &[u8], off: usize) -> Option<f64> {
+    let sec = le_i64(buf, off)?;
+    let nsec = le_i64(buf, off + 8)?;
+    Some(sec as f64 + nsec as f64 / 1_000_000_000.0)
+}
+
+fn parse_bulk_entry(entry: &[u8]) -> Option<BulkEntry> {
+    if entry.len() < 24 {
+        return None;
+    }
+    // [0..4) 长度；[4..24) attribute_set_t（common, vol, dir, file, fork）
+    let common = le_u32(entry, 4)?;
+    let fileattr = le_u32(entry, 16)?;
+    if common & ATTR_CMN_NAME == 0 || common & ATTR_CMN_OBJTYPE == 0 {
+        return None;
+    }
+    let mut p = 24usize;
+    let name_ref_off = p;
+    if common & ATTR_CMN_NAME != 0 {
+        p += 8;
+    }
+    if common & ATTR_CMN_DEVID == 0 {
+        return None;
+    }
+    let dev = le_u32(entry, p)?;
+    p += 4;
+    let objtype = le_u32(entry, p)?;
+    p += 4;
+    let mut btime = 0.0;
+    if common & ATTR_CMN_CRTIME != 0 {
+        btime = timespec_secs(entry, p)?;
+        p += 16;
+    }
+    let mut mtime = 0.0;
+    if common & ATTR_CMN_MODTIME != 0 {
+        mtime = timespec_secs(entry, p)?;
+        p += 16;
+    }
+    let mut atime = 0.0;
+    if common & ATTR_CMN_ACCTIME != 0 {
+        atime = timespec_secs(entry, p)?;
+        p += 16;
+    }
+    let is_dir = objtype == VDIR;
+    let is_symlink = objtype == VLNK;
+    let mut size = 0u64;
+    if fileattr & ATTR_FILE_DATALENGTH != 0 {
+        let raw = le_i64(entry, p)?;
+        if raw > 0 {
+            size = raw as u64;
+        }
+    }
+    let name_ref = entry.get(name_ref_off..name_ref_off + 8)?;
+    let offset = i32::from_le_bytes(name_ref[0..4].try_into().ok()?) as isize;
+    let nlen = u32::from_le_bytes(name_ref[4..8].try_into().ok()?) as usize;
+    let name_start = (name_ref_off as isize).checked_add(offset)?;
+    if name_start < 0 || name_start as usize >= entry.len() {
+        return None;
+    }
+    let start = name_start as usize;
+    let end = start.checked_add(nlen)?.min(entry.len());
+    let raw_name = &entry[start..end];
+    let raw_name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
+    if raw_name.is_empty() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(raw_name).into_owned();
+    let name_os = OsString::from_vec(raw_name.to_vec());
+    Some(BulkEntry {
+        name,
+        name_os,
+        dev,
+        is_dir,
+        is_symlink,
+        size: if is_dir { 0 } else { size },
+        mtime,
+        atime,
+        btime,
+    })
+}
+
+fn list_dir_bulk(dir: &Path) -> io::Result<Vec<BulkEntry>> {
+    let file = File::open(dir)?;
+    let fd = file.as_raw_fd();
+    let mut attrlist = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: ATTR_CMN_RETURNED_ATTRS
+            | ATTR_CMN_NAME
+            | ATTR_CMN_DEVID
+            | ATTR_CMN_OBJTYPE
+            | ATTR_CMN_CRTIME
+            | ATTR_CMN_MODTIME
+            | ATTR_CMN_ACCTIME,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: ATTR_FILE_DATALENGTH,
+        forkattr: 0,
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut out: Vec<BulkEntry> = Vec::new();
+    loop {
+        let ret = unsafe {
+            getattrlistbulk(
+                fd,
+                &mut attrlist,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+                0,
+            )
+        };
+        if ret == 0 {
+            break;
+        }
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let mut start = 0usize;
+        for _ in 0..ret {
+            if start + 4 > buf.len() {
+                return Err(invalid("getattrlistbulk 条目越界"));
+            }
+            let len = u32::from_le_bytes(buf[start..start + 4].try_into().unwrap()) as usize;
+            if len < 24 || start + len > buf.len() {
+                return Err(invalid("getattrlistbulk 条目长度无效"));
+            }
+            let entry = &buf[start..start + len];
+            match parse_bulk_entry(entry) {
+                Some(e) => out.push(e),
+                None => return Err(invalid("无法解析 getattrlistbulk 条目")),
+            }
+            start += len;
+        }
+    }
+    Ok(out)
+}
+
+fn scan_dir_std(
+    dir: &Path,
+    root_dev: u64,
+    skip: &HashSet<String>,
+    old: Option<&Index>,
+    out: &mut Vec<Entry>,
+    children: &mut Vec<PathBuf>,
+) {
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(old_idx) = old {
+                if is_permission_denied(&e) {
+                    copy_old_subtree(old_idx, &dir.to_string_lossy(), skip, out);
+                }
+            }
+            return;
+        }
+    };
+    for dent in rd {
+        let dent = match dent {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        let ft = match dent.file_type() {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = dent.path();
+        let path_str = path.to_string_lossy().to_string();
+        if skip.contains(&path_str) || SKIP_DIRS.contains(&path_str.as_str()) {
+            continue;
+        }
+        let m = match dent.metadata() {
+            Ok(m) => m,
+            Err(_) => {
+                if let Some(old_idx) = old {
+                    if let Some(j) = old_idx.find_by_path(&path_str) {
+                        out.push(old_entry_at(old_idx, j));
+                    }
+                }
+                continue;
+            }
+        };
+        let is_dir = ft.is_dir();
+        if is_dir && m.dev() != root_dev {
+            continue;
+        }
+        let name = match path.file_name() {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => continue,
+        };
+        let ts = |r: io::Result<SystemTime>| -> f64 {
+            r.ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0)
+        };
+        out.push(Entry {
+            path: path_str,
+            name_lower: name.to_lowercase(),
+            is_dir,
+            size: if is_dir { 0 } else { m.len() },
+            mtime: ts(m.modified()),
+            atime: ts(m.accessed()),
+            btime: ts(m.created()),
+        });
+        if is_dir {
+            children.push(path);
+        }
+    }
+}
+
+fn scan_one_dir(
+    dir: &Path,
+    root_dev: u64,
+    skip: &HashSet<String>,
+    old: Option<&Index>,
+    out: &mut Vec<Entry>,
+    children: &mut Vec<PathBuf>,
+) {
+    match list_dir_bulk(dir) {
+        Ok(bulk) => {
+            for b in bulk {
+                if b.is_symlink {
+                    continue;
+                }
+                let path = dir.join(&b.name_os);
+                let path_str = path.to_string_lossy().to_string();
+                if skip.contains(&path_str) || SKIP_DIRS.contains(&path_str.as_str()) {
+                    continue;
+                }
+                if b.is_dir && b.dev as u64 != root_dev {
+                    continue;
+                }
+                out.push(Entry {
+                    path: path_str,
+                    name_lower: b.name.to_lowercase(),
+                    is_dir: b.is_dir,
+                    size: if b.is_dir { 0 } else { b.size },
+                    mtime: b.mtime,
+                    atime: b.atime,
+                    btime: b.btime,
+                });
+                if b.is_dir {
+                    children.push(path);
+                }
+            }
+        }
+        Err(e) => {
+            if is_permission_denied(&e) {
+                if let Some(old_idx) = old {
+                    copy_old_subtree(old_idx, &dir.to_string_lossy(), skip, out);
+                }
+                return;
+            }
+            scan_dir_std(dir, root_dev, skip, old, out, children);
+        }
+    }
+}
+
+struct WalkTask {
+    dir: PathBuf,
+    root_dev: u64,
+}
+
+struct WalkState {
+    queue: VecDeque<WalkTask>,
+    active: usize,
+    done: bool,
+}
+
+fn walk_roots_parallel(
+    roots: &[String],
+    skip: &HashSet<String>,
+    old: Option<&Index>,
+) -> Vec<Entry> {
+    let mut roots_with_dev: Vec<(PathBuf, u64)> = Vec::new();
+    for root in roots {
+        if let Ok(st) = fs::metadata(root) {
+            roots_with_dev.push((PathBuf::from(root), st.dev()));
+        }
+    }
+    if roots_with_dev.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::env::var("CLINGX_INDEX_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+        });
+    let state = Mutex::new(WalkState {
+        queue: roots_with_dev
+            .into_iter()
+            .map(|(dir, root_dev)| WalkTask { dir, root_dev })
+            .collect(),
+        active: 0,
+        done: false,
+    });
+    let cond = Condvar::new();
+    let results: Vec<Vec<Entry>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut out: Vec<Entry> = Vec::new();
+                loop {
+                    let task = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(t) = st.queue.pop_front() {
+                                st.active += 1;
+                                break Some(t);
+                            }
+                            if st.done || st.active == 0 {
+                                st.done = true;
+                                cond.notify_all();
+                                break None;
+                            }
+                            st = cond.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let task = match task {
+                        Some(t) => t,
+                        None => break,
+                    };
+                    let mut children: Vec<PathBuf> = Vec::new();
+                    // 单个目录扫描即使 panic 也不能让 active 计数泄漏、拖死其他 worker。
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        scan_one_dir(&task.dir, task.root_dev, skip, old, &mut out, &mut children);
+                    }));
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        for child in children {
+                            st.queue.push_back(WalkTask {
+                                dir: child,
+                                root_dev: task.root_dev,
+                            });
+                        }
+                        st.active -= 1;
+                        if st.active == 0 && st.queue.is_empty() {
+                            st.done = true;
+                        }
+                        cond.notify_all();
+                    }
+                }
+                out
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let total: usize = results.iter().map(|v| v.len()).sum();
+    let mut out: Vec<Entry> = Vec::with_capacity(total);
+    for part in results {
+        out.extend(part);
+    }
+    out
+}
+
+fn walk_roots(
+    roots: &[String],
+    skip: &HashSet<String>,
+    progress: &mut dyn FnMut(u64),
+    old: Option<&Index>,
+) -> Vec<Entry> {
+    if std::env::var("CLINGX_INDEX_KERNEL")
+        .map(|v| v.eq_ignore_ascii_case("legacy"))
+        .unwrap_or(false)
+    {
+        return walk_roots_legacy(roots, skip, progress, old);
+    }
+    let out = walk_roots_parallel(roots, skip, old);
+    progress(out.len() as u64);
     out
 }
 
@@ -300,7 +810,13 @@ pub fn build(
     skip.insert(db.to_string());
     skip.insert(tmp_str.clone());
 
-    let mut entries = walk_roots(&root_list, &skip, progress);
+    let old_index = if Path::new(db).exists() {
+        Index::open(db).ok()
+    } else {
+        None
+    };
+    let mut entries = walk_roots(&root_list, &skip, progress, old_index.as_ref());
+    drop(old_index);
     entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     entries.dedup_by(|a, b| a.path == b.path);
 
@@ -722,6 +1238,33 @@ impl Index {
         unsafe { *self.is_dir.add(i) != 0 }
     }
 
+    /// 判断目录在当前索引快照里是否有任何子项。条目按路径字节序排序，
+    /// 但 `foo.txt` 等兄弟项会排在 `foo` 与 `foo/child` 之间，所以从
+    /// `path + "/"` 的下界开始找，而不是只看紧邻的下一条。
+    #[inline]
+    pub fn dir_has_children(&self, i: usize) -> bool {
+        let p = self.path_slice(i);
+        if p == b"/" {
+            let mut k = self.lower_bound_path("/");
+            while k < self.count && self.path_slice(k) == b"/" {
+                k += 1;
+            }
+            return k < self.count
+                && self.path_slice(k).len() > 1
+                && self.path_slice(k)[0] == b'/';
+        }
+        let mut prefix = Vec::with_capacity(p.len() + 1);
+        prefix.extend_from_slice(p);
+        prefix.push(b'/');
+        let prefix_str = unsafe { std::str::from_utf8_unchecked(&prefix) };
+        let k = self.lower_bound_path(prefix_str);
+        if k >= self.count {
+            return false;
+        }
+        let next = self.path_slice(k);
+        next.len() > prefix.len() && next.starts_with(prefix.as_slice())
+    }
+
     #[inline]
     pub fn size(&self, i: usize) -> u64 {
         unsafe { *self.sizes.add(i) }
@@ -916,4 +1459,32 @@ pub fn stats_json(st: &Stats) -> String {
     }
     out.push('}');
     out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_lists_entries_and_metadata() {
+        let dir = std::env::temp_dir().join(format!("clingx-bulk-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("hello.txt"), b"abc").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("hello.txt"), dir.join("link")).unwrap();
+        let entries = list_dir_bulk(&dir).expect("getattrlistbulk 应成功");
+        let hello = entries.iter().find(|e| e.name == "hello.txt").expect("hello.txt");
+        assert!(!hello.is_dir && !hello.is_symlink);
+        assert_eq!(hello.size, 3);
+        assert!(hello.mtime > 0.0);
+        assert!(hello.btime > 0.0);
+        let sub = entries.iter().find(|e| e.name == "sub").expect("sub");
+        assert!(sub.is_dir);
+        assert_eq!(sub.size, 0);
+        let link = entries.iter().find(|e| e.name == "link").expect("link");
+        assert!(link.is_symlink);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

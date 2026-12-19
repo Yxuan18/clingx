@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import re as _re
 import sqlite3
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 DEFAULT_DB = os.path.expanduser("~/Library/Application Support/clingx/index.sqlite")
 
@@ -92,7 +94,43 @@ def _ext_of(name: str) -> str:
     return name[idx + 1:].lower()
 
 
-def walk_roots(roots: list[str], on_progress=None, skip_paths: set[str] | None = None):
+def _is_permission_denied(exc: OSError) -> bool:
+    return exc.errno in (errno.EACCES, errno.EPERM)
+
+
+def _copy_old_subtree(old_conn, dirpath: str, skip: set[str]):
+    prefix = "/" if dirpath == "/" else dirpath.rstrip("/") + "/"
+    try:
+        rows = old_conn.execute(
+            "SELECT path,name,dir,ext,is_dir,size,mtime,atime,btime "
+            "FROM files WHERE path >= ? ORDER BY path",
+            (prefix,),
+        )
+    except sqlite3.Error:
+        return
+    for row in rows:
+        if not row[0].startswith(prefix):
+            break
+        if row[0] in skip:
+            continue
+        yield row
+
+
+def _old_entry_by_path(old_conn, path: str):
+    if old_conn is None:
+        return None
+    try:
+        return old_conn.execute(
+            "SELECT path,name,dir,ext,is_dir,size,mtime,atime,btime "
+            "FROM files WHERE path = ?",
+            (path,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def walk_roots(roots: list[str], on_progress=None, skip_paths: set[str] | None = None,
+               old_conn=None):
     """产出 (path, name, dir, ext, is_dir, size, mtime, atime, btime)。不跨文件系统边界。"""
     skip = SKIP_DIRS | (skip_paths or set())
     for root in roots:
@@ -108,7 +146,9 @@ def walk_roots(roots: list[str], on_progress=None, skip_paths: set[str] | None =
             try:
                 with os.scandir(dirpath) as it:
                     entries = list(it)
-            except OSError:
+            except OSError as exc:
+                if old_conn is not None and _is_permission_denied(exc):
+                    yield from _copy_old_subtree(old_conn, dirpath, skip)
                 continue
             for entry in entries:
                 path = entry.path
@@ -122,6 +162,9 @@ def walk_roots(roots: list[str], on_progress=None, skip_paths: set[str] | None =
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
+                    old_row = _old_entry_by_path(old_conn, path)
+                    if old_row is not None:
+                        yield old_row
                     continue
                 is_dir = entry.is_dir(follow_symlinks=False)
                 if is_dir and st.st_dev != root_dev:
@@ -158,6 +201,12 @@ def build_index(db: str | None = None, roots: list[str] | None = None, progress=
     started = time.time()
     files = dirs = 0
     batch = []
+    old_conn = None
+    if os.path.exists(target):
+        try:
+            old_conn = sqlite3.connect(target)
+        except sqlite3.Error:
+            old_conn = None
     skip = {target, tmp_path}
     for base in (target, tmp_path):
         for suffix in ("-journal", "-wal", "-shm"):
@@ -169,7 +218,7 @@ def build_index(db: str | None = None, roots: list[str] | None = None, progress=
         conn.execute("PRAGMA journal_mode=OFF")
         conn.execute("BEGIN")
         last_report = started
-        for row in walk_roots(root_list, skip_paths=skip):
+        for row in walk_roots(root_list, skip_paths=skip, old_conn=old_conn):
             batch.append(row)
             if row[4]:
                 dirs += 1
@@ -188,6 +237,9 @@ def build_index(db: str | None = None, roots: list[str] | None = None, progress=
                 if progress and now - last_report >= 1.0:
                     last_report = now
                     progress(files + dirs)
+        if old_conn is not None:
+            old_conn.close()
+            old_conn = None
         if batch:
             conn.executemany(
                 "INSERT OR IGNORE INTO files(path,name,dir,name_lower,ext,is_dir,size,mtime,atime,btime) "
@@ -196,9 +248,10 @@ def build_index(db: str | None = None, roots: list[str] | None = None, progress=
             )
         conn.commit()
         duration = time.time() - started
+        built_at_unix = int(time.time())
         meta = {
-            "built_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "built_at_unix": str(int(time.time())),
+            "built_at": datetime.fromtimestamp(built_at_unix, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "built_at_unix": str(built_at_unix),
             "duration_s": f"{duration:.2f}",
             "roots": "\n".join(root_list),
             "files": str(files),
@@ -210,6 +263,8 @@ def build_index(db: str | None = None, roots: list[str] | None = None, progress=
         conn.close()
         os.replace(tmp_path, target)
     except BaseException:
+        if old_conn is not None:
+            old_conn.close()
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -246,10 +301,29 @@ def stats(db: str | None = None) -> dict:
     }
 
 
+_SQL_REGEX_CACHE: dict[str, _re.Pattern] = {}
+
+
+def _sqlite_regexp(pattern: str, value: str | None) -> int:
+    if value is None:
+        return 0
+    rx = _SQL_REGEX_CACHE.get(pattern)
+    if rx is None:
+        try:
+            rx = _re.compile(pattern, _re.IGNORECASE)
+        except _re.error:
+            return 0
+        if len(_SQL_REGEX_CACHE) > 128:
+            _SQL_REGEX_CACHE.clear()
+        _SQL_REGEX_CACHE[pattern] = rx
+    return 1 if rx.search(value) else 0
+
+
 def connect(db: str | None = None) -> sqlite3.Connection:
     target = db_path(db)
     conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    conn.create_function("REGEXP", 2, _sqlite_regexp, deterministic=True)
     return conn
 
 

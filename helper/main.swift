@@ -5,7 +5,10 @@
 
 import Cocoa
 import Carbon
+import Darwin
 import QuartzCore
+import CoreServices
+import ServiceManagement
 
 // MARK: - 配置与快捷键解析
 
@@ -188,6 +191,111 @@ struct IndexStats {
     var files: Int
     var dirs: Int
     var builtAt: TimeInterval
+    var roots: [String] = []
+    var db: String = ""
+}
+
+/// FSEvents 返回的是解析过符号链接的规范路径（例如 `/private/var/...`），
+/// 而 `NSTemporaryDirectory()`、统计里的根目录可能是 `/var/...` 或带尾斜杠。
+private func canonicalWatchPath(_ path: String) -> String {
+    guard !path.isEmpty else { return path }
+    // Foundation 的 resolvingSymlinksInPath() 在本机不会把 /var、/tmp 解析到
+    // /private/...，必须用 POSIX realpath 才能和 FSEvents 的规范路径对上。
+    if let resolved = realpath(path, nil) {
+        let p = String(cString: resolved)
+        free(resolved)
+        return p
+    }
+    var p = URL(fileURLWithPath: path).standardizedFileURL.path
+    while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+    return p
+}
+
+/// 监听文件系统变化（FSEvents）：稳定防抖后由 AppDelegate 触发重建。
+final class IndexWatcher {
+    private var stream: FSEventStreamRef?
+    private let queue = DispatchQueue(label: "com.clingx.fsevents", qos: .utility)
+    private var ignoredPrefixes: [String] = []
+    private var watchPaths: [String] = []
+    private var onChange: (() -> Void)?
+    private(set) var isRunning = false
+
+    func matches(paths: [String], ignored: [String]) -> Bool {
+        isRunning && watchPaths == paths && ignoredPrefixes == ignored
+    }
+
+    func start(paths: [String], ignored: [String], onChange: @escaping () -> Void) {
+        stop()
+        let existing = paths.filter { FileManager.default.fileExists(atPath: $0) }
+        guard !existing.isEmpty else { return }
+        watchPaths = existing
+        ignoredPrefixes = ignored
+        self.onChange = onChange
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let flags: FSEventStreamCreateFlags = UInt32(
+            kFSEventStreamCreateFlagFileEvents |
+            kFSEventStreamCreateFlagNoDefer |
+            kFSEventStreamCreateFlagWatchRoot
+        )
+        let callback: FSEventStreamCallback = { (_, clientInfo, numEvents, eventPaths, eventFlags, _) in
+            guard let clientInfo = clientInfo else { return }
+            let watcher = Unmanaged<IndexWatcher>.fromOpaque(clientInfo).takeUnretainedValue()
+            let pathPtr = eventPaths.assumingMemoryBound(to: UnsafeMutablePointer<CChar>.self)
+            var relevant = false
+            for i in 0..<numEvents {
+                let path = String(cString: pathPtr[i])
+                if watcher.isIgnored(path) { continue }
+                relevant = true
+                break
+            }
+            if relevant {
+                watcher.onChange?()
+            }
+        }
+        guard let created = FSEventStreamCreate(
+            kCFAllocatorDefault,
+            callback,
+            &context,
+            existing as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            2.0,
+            flags
+        ) else { return }
+        stream = created
+        FSEventStreamSetDispatchQueue(created, queue)
+        if !FSEventStreamStart(created) {
+            stop()
+            return
+        }
+        isRunning = true
+    }
+
+    func stop() {
+        if let s = stream {
+            FSEventStreamStop(s)
+            FSEventStreamInvalidate(s)
+            FSEventStreamRelease(s)
+        }
+        stream = nil
+        isRunning = false
+    }
+
+    private func isIgnored(_ rawPath: String) -> Bool {
+        let path = canonicalWatchPath(rawPath)
+        for prefix in ignoredPrefixes where !prefix.isEmpty && prefix != "/" {
+            let p = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
+            if path == p || path.hasPrefix(p + "/") {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 final class ProcessOutputBox {
@@ -280,7 +388,10 @@ func parseIndexStats(_ data: Data) -> IndexStats? {
     let files = (obj["files"] as? NSNumber)?.intValue ?? 0
     let dirs = (obj["dirs"] as? NSNumber)?.intValue ?? 0
     let builtAt = (obj["builtAt"] as? NSNumber)?.doubleValue ?? 0
-    return IndexStats(exists: exists, files: files, dirs: dirs, builtAt: builtAt)
+    let roots = obj["roots"] as? [String] ?? []
+    let db = obj["db"] as? String ?? ""
+    return IndexStats(exists: exists, files: files, dirs: dirs, builtAt: builtAt,
+                      roots: roots, db: db)
 }
 
 enum EngineSearchReply {
@@ -299,9 +410,18 @@ final class ClingxEngineClient {
     private var stdoutHandle: FileHandle?
     private var readBuffer = Data()
 
-    func search(query: String, limit: Int, all: Bool, completion: @escaping (EngineSearchReply) -> Void) {
+    func search(query: String, limit: Int, offset: Int = 0, all: Bool,
+                completion: @escaping (EngineSearchReply) -> Void) {
         queue.async {
-            let reply = self.performSearch(query: query, limit: limit, all: all)
+            let reply = self.performSearch(query: query, limit: limit, offset: offset, all: all)
+            DispatchQueue.main.async { completion(reply) }
+        }
+    }
+
+    /// 空查询首屏：取索引里最近修改的文件，给小白用户直接看到可操作的真实结果。
+    func recent(limit: Int, completion: @escaping (EngineSearchReply) -> Void) {
+        queue.async {
+            let reply = self.performRecent(limit: limit)
             DispatchQueue.main.async { completion(reply) }
         }
     }
@@ -404,9 +524,18 @@ final class ClingxEngineClient {
         }
     }
 
-    private func performSearch(query: String, limit: Int, all: Bool) -> EngineSearchReply {
+    private func performSearch(query: String, limit: Int, offset: Int, all: Bool) -> EngineSearchReply {
         var payload: [String: Any] = ["cmd": "search", "query": query, "limit": limit]
+        if offset > 0 { payload["offset"] = offset }
         if all { payload["all"] = true }
+        return performPayload(payload)
+    }
+
+    private func performRecent(limit: Int) -> EngineSearchReply {
+        performPayload(["cmd": "recent", "limit": limit])
+    }
+
+    private func performPayload(_ payload: [String: Any]) -> EngineSearchReply {
         var data = sendAndRead(payload)
         if data == nil {
             // 引擎可能刚好因空闲退出或崩溃：重启一次再试；仍失败则回退 CLI。
@@ -1080,7 +1209,9 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
     var autoAllWork: DispatchWorkItem?
     var currentQuery = ""
     var currentSearchAll = false
+    var currentTotal = 0
     var searchInFlight = false
+    var pagingInFlight = false
     var canExpandAll = false
     var hudError = false
     var feedbackToken = 0
@@ -1088,6 +1219,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
     private var didAutoBuild = false
     let autoShowAllLimit = 5_000
     let manualShowAllLimit = 50_000
+    let pageSize = 1_000
 
     override init() {
         panel = SearchPanel(contentRect: NSRect(x: 0, y: 0, width: 780, height: 520),
@@ -1191,7 +1323,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
             contextMenu.addItem(item)
         }
         table.menu = contextMenu
-        resultsContainer.emptyView.onAction = { [weak self] in self?.startBuild() }
+        resultsContainer.emptyView.onAction = { [weak self] in self?.startBuild(quickFirst: true) }
 
         // 零文字 HUD：进度 / 警告 / 复制反馈 / 数字计数 / 加载全部图标
         hud.translatesAutoresizingMaskIntoConstraints = false
@@ -1316,15 +1448,20 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
             autoAllWork = nil
             generation += 1
             searchInFlight = false
+            pagingInFlight = false
+            currentTotal = 0
             currentProcess?.terminate()
             currentProcess = nil
             results = []
             table.reloadData()
             showHintState()
             resetHUD()
+            if let st = stats, st.exists {
+                loadRecent()
+            }
         }
         if thenBuild {
-            startBuild()
+            startBuild(quickFirst: true)
         }
     }
 
@@ -1350,6 +1487,8 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         autoAllWork?.cancel()
         autoAllWork = nil
         generation += 1
+        searchInFlight = false
+        pagingInFlight = false
         currentProcess?.terminate()
         currentProcess = nil
         engineClient.shutdown()
@@ -1374,6 +1513,8 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         autoAllWork = nil
         // 取消正在跑的一次性 CLI 搜索（如内容搜索），并让在途结果失效。
         generation += 1
+        searchInFlight = false
+        pagingInFlight = false
         currentProcess?.terminate()
         currentProcess = nil
         visibilityToken += 1
@@ -1432,7 +1573,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
     }
 
     func updateHUD() {
-        let busy = buildProcess != nil || searchInFlight
+        let busy = buildProcess != nil || searchInFlight || pagingInFlight
         if busy {
             if spinner.isHidden { spinner.startAnimation(nil) }
             spinner.isHidden = false
@@ -1476,7 +1617,11 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
     func applyStatsToUI() {
         let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty && results.isEmpty {
-            showHintState()
+            if let st = stats, st.exists, !searchInFlight {
+                loadRecent()
+            } else {
+                showHintState()
+            }
         }
         updateHUD()
     }
@@ -1485,15 +1630,16 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         guard autoBuildIfMissing, !didAutoBuild, buildProcess == nil,
               let st = stats, !st.exists, resolveClingxBinary() != nil else { return }
         didAutoBuild = true
-        startBuild()
+        startBuild(quickFirst: true)
     }
 
-    func refreshStatsSync() {
+    func refreshStatsSync(syncWatcher: Bool = true) {
         guard let binary = resolveClingxBinary() else {
             statsToken += 1
             statsRefreshInFlight = false
             stats = nil
             applyStatsToUI()
+            if syncWatcher { appDelegate?.syncIndexWatcher() }
             return
         }
         statsToken += 1
@@ -1501,6 +1647,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         stats = fetchIndexStats(binary: binary)
         applyStatsToUI()
         maybeAutoBuild()
+        if syncWatcher { appDelegate?.syncIndexWatcher() }
     }
 
     func refreshStatsAsync() {
@@ -1508,6 +1655,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         guard resolveClingxBinary() != nil else {
             stats = nil
             applyStatsToUI()
+            appDelegate?.syncIndexWatcher()
             return
         }
         statsRefreshInFlight = true
@@ -1519,6 +1667,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
             self.stats = st
             self.applyStatsToUI()
             self.maybeAutoBuild()
+            appDelegate?.syncIndexWatcher()
         }
     }
 
@@ -1576,8 +1725,10 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         return false
     }
 
-    func runSearch(_ raw: String, all: Bool = false) {
-        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// 空查询时显示最近修改的文件：第一屏就有可操作的真实结果，新手不需要先理解空界面。
+    func loadRecent() {
+        let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty else { return }
         debounceWork?.cancel()
         debounceWork = nil
         autoAllWork?.cancel()
@@ -1586,11 +1737,22 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         let gen = generation
         currentProcess?.terminate()
         currentProcess = nil
-        currentQuery = query
-        currentSearchAll = all
+        currentQuery = ""
+        currentSearchAll = true
+        currentTotal = 0
+        pagingInFlight = false
         canExpandAll = false
         hudError = false
-        if query.isEmpty {
+        guard let binary = resolveClingxBinary() else {
+            searchInFlight = false
+            results = []
+            table.reloadData()
+            hudError = true
+            showErrorState()
+            updateHUD()
+            return
+        }
+        guard let st = stats, st.exists else {
             searchInFlight = false
             results = []
             table.reloadData()
@@ -1598,6 +1760,59 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
             resetHUD()
             return
         }
+        _ = st
+        searchInFlight = true
+        updateHUD()
+        engineClient.recent(limit: 200) { [weak self] reply in
+            guard let self = self, gen == self.generation else { return }
+            switch reply {
+            case .success(let out):
+                self.searchInFlight = false
+                self.applySearchResult(status: 0, out: out, err: "")
+            case .failure(let code, let message):
+                self.searchInFlight = false
+                self.applySearchResult(status: code, out: "", err: message)
+            case .unavailable:
+                // 引擎不可用时退回一次性 CLI 的日期查询，保证仍能看到真实文件。
+                self.launchCliSearch(binary: binary, query: "dm:thisweek", gen: gen,
+                                     all: false, offset: 0, paging: false)
+            }
+        }
+    }
+
+    func reloadAfterBuild() {
+        let q = searchField.stringValue
+        if q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let st = stats, st.exists {
+                if !searchInFlight { loadRecent() }
+            } else {
+                showHintState()
+            }
+        } else {
+            runSearch(q)
+        }
+    }
+
+    func runSearch(_ raw: String, all: Bool = false) {
+        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        debounceWork?.cancel()
+        debounceWork = nil
+        autoAllWork?.cancel()
+        autoAllWork = nil
+        if query.isEmpty {
+            loadRecent()
+            return
+        }
+        generation += 1
+        let gen = generation
+        currentProcess?.terminate()
+        currentProcess = nil
+        currentQuery = query
+        currentSearchAll = all
+        currentTotal = 0
+        pagingInFlight = false
+        canExpandAll = false
+        hudError = false
         searchInFlight = true
         updateHUD()
         guard let binary = resolveClingxBinary() else {
@@ -1610,10 +1825,10 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
             return
         }
         if needsOneShotCLI(query) {
-            launchCliSearch(binary: binary, query: query, gen: gen, all: all)
+            launchCliSearch(binary: binary, query: query, gen: gen, all: all, offset: 0, paging: false)
             return
         }
-        engineClient.search(query: query, limit: 200, all: all) { [weak self] reply in
+        engineClient.search(query: query, limit: 200, offset: 0, all: all) { [weak self] reply in
             guard let self = self, gen == self.generation else { return }
             switch reply {
             case .success(let out):
@@ -1625,17 +1840,22 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
                 self.searchInFlight = false
                 self.applySearchResult(status: code, out: "", err: message)
             case .unavailable:
-                self.launchCliSearch(binary: binary, query: query, gen: gen, all: all)
+                self.launchCliSearch(binary: binary, query: query, gen: gen, all: all,
+                                     offset: 0, paging: false)
             }
         }
     }
 
-    func launchCliSearch(binary: String, query: String, gen: Int, all: Bool) {
+    func launchCliSearch(binary: String, query: String, gen: Int, all: Bool,
+                         offset: Int = 0, paging: Bool = false) {
         var args = ["search", query, "--json"]
         if all {
             args.append("--all")
         } else {
-            args += ["-n", "200"]
+            args += ["-n", "\(paging ? pageSize : 200)"]
+            if offset > 0 {
+                args += ["--offset", "\(offset)"]
+            }
         }
         do {
             currentProcess = try launchClingx(
@@ -1647,16 +1867,26 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
                 DispatchQueue.main.async {
                     guard let self = self, gen == self.generation else { return }
                     self.currentProcess = nil
-                    self.searchInFlight = false
-                    self.applySearchResult(status: status, out: outStr, err: errStr)
+                    if paging {
+                        self.pagingInFlight = false
+                        self.applyPagingResult(status: status, out: outStr, err: errStr)
+                    } else {
+                        self.searchInFlight = false
+                        self.applySearchResult(status: status, out: outStr, err: errStr)
+                    }
                 }
             }
         } catch {
             currentProcess = nil
-            searchInFlight = false
-            hudError = true
-            showErrorState()
-            updateHUD()
+            if paging {
+                pagingInFlight = false
+                updateHUD()
+            } else {
+                searchInFlight = false
+                hudError = true
+                showErrorState()
+                updateHUD()
+            }
         }
     }
 
@@ -1685,6 +1915,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
                 return
             }
             let total = (obj["total"] as? NSNumber)?.intValue ?? items.count
+            currentTotal = total
             let warnings = obj["warnings"] as? [String] ?? []
             results = items
             table.reloadData()
@@ -1700,8 +1931,8 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
                     countLabel.stringValue = "\(formatCount(items.count))/\(formatCount(total))"
                     if total <= autoShowAllLimit && !needsOneShotCLI(currentQuery) {
                         scheduleAutoAll(query: currentQuery, gen: generation)
-                    } else if total <= manualShowAllLimit {
-                        canExpandAll = true
+                    } else {
+                        canExpandAll = total <= manualShowAllLimit
                     }
                 } else {
                     countLabel.stringValue = formatCount(items.count)
@@ -1739,9 +1970,100 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         updateHUD()
     }
 
+    /// 滚动接近列表底部时按页加载后续结果；超过 50,000 项时不再需要一次性拉全。
+    func maybeLoadMore(forRow row: Int) {
+        guard !currentSearchAll, !searchInFlight, !pagingInFlight,
+              currentTotal > autoShowAllLimit,
+              results.count < currentTotal,
+              row >= results.count - 80 else { return }
+        let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentQuery.isEmpty, currentQuery == trimmed else { return }
+        loadNextPage()
+    }
+
+    func loadNextPage() {
+        guard !pagingInFlight, !searchInFlight, !currentSearchAll,
+              results.count < currentTotal else { return }
+        let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentQuery.isEmpty, currentQuery == trimmed,
+              let binary = resolveClingxBinary() else { return }
+        let gen = generation
+        let offset = results.count
+        let q = currentQuery
+        pagingInFlight = true
+        updateHUD()
+        if needsOneShotCLI(q) {
+            launchCliSearch(binary: binary, query: q, gen: gen, all: false,
+                            offset: offset, paging: true)
+            return
+        }
+        engineClient.search(query: q, limit: pageSize, offset: offset, all: false) { [weak self] reply in
+            guard let self = self, gen == self.generation else { return }
+            switch reply {
+            case .success(let out):
+                self.pagingInFlight = false
+                self.applyPagingResult(status: 0, out: out, err: "")
+            case .failure(let code, let message):
+                self.pagingInFlight = false
+                self.applyPagingResult(status: code, out: "", err: message)
+            case .unavailable:
+                self.launchCliSearch(binary: binary, query: q, gen: gen, all: false,
+                                     offset: offset, paging: true)
+            }
+        }
+    }
+
+    func applyPagingResult(status: Int32, out: String, err: String) {
+        guard status == 0,
+              let data = out.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = obj["results"] as? [[String: Any]] else {
+            hudError = true
+            updateHUD()
+            return
+        }
+        let total = (obj["total"] as? NSNumber)?.intValue ?? currentTotal
+        currentTotal = total
+        let warnings = obj["warnings"] as? [String] ?? []
+        hudError = !warnings.isEmpty
+        let oldCount = results.count
+        if !items.isEmpty {
+            results.append(contentsOf: items)
+            table.noteNumberOfRowsChanged()
+            table.reloadData(forRowIndexes: IndexSet(integersIn: oldCount..<results.count),
+                             columnIndexes: IndexSet(integer: 0))
+            resultsContainer.syncTableWidth()
+        }
+        if results.count < total {
+            countLabel.stringValue = "\(formatCount(results.count))/\(formatCount(total))"
+            canExpandAll = total <= manualShowAllLimit
+        } else {
+            countLabel.stringValue = formatCount(results.count)
+            canExpandAll = false
+        }
+        countLabel.setAccessibilityLabel("\(formatCount(total)) 项结果")
+        hideEmptyState()
+        updateHUD()
+    }
+
     // MARK: 建立索引
 
-    func startBuild() {
+    func quickBuildRoots() -> [String] {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        var candidates = ["Desktop", "Documents", "Downloads", "Applications"].map {
+            (home as NSString).appendingPathComponent($0)
+        }
+        candidates.append("/Applications")
+        var seen = Set<String>()
+        return candidates.filter { p in
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: p, isDirectory: &isDir) && isDir.boolValue
+                && seen.insert(p).inserted
+        }
+    }
+
+    func startBuild(quickFirst: Bool = false, useSavedRoots: Bool = true) {
         guard buildProcess == nil else { return }
         guard let binary = resolveClingxBinary() else {
             hudError = true
@@ -1749,22 +2071,49 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
             updateHUD()
             return
         }
+        didAutoBuild = true
         statsToken += 1
         statsRefreshInFlight = false
+        if stats == nil {
+            stats = fetchIndexStats(binary: binary)
+        }
+        var buildArgs = ["index", "build"]
+        var quickStage = false
+        if quickFirst && stats?.exists != true {
+            let roots = quickBuildRoots()
+            if !roots.isEmpty {
+                quickStage = true
+                for root in roots {
+                    buildArgs += ["--root", root]
+                }
+            }
+        }
+        if !quickStage && useSavedRoots, let roots = stats?.roots, !roots.isEmpty {
+            for root in roots {
+                buildArgs += ["--root", root]
+            }
+        }
         do {
-            buildProcess = try launchClingx(binary: binary, arguments: ["index", "build"]) {
+            appDelegate?.willStartIndexBuild()
+            buildProcess = try launchClingx(binary: binary, arguments: buildArgs) {
                 [weak self] status, _, _ in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     self.buildProcess = nil
-                    self.refreshStatsSync()
-                    if status == 0 {
-                        let q = self.searchField.stringValue
-                        if q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            self.showHintState()
-                        } else {
-                            self.runSearch(q)
+                    if quickStage {
+                        if status == 0 {
+                            self.refreshStatsSync(syncWatcher: false)
+                            // 快速快照已可搜索：先展示真实结果，后台继续完成全盘索引。
+                            self.reloadAfterBuild()
                         }
+                        // 快速构建失败同样退回直接全盘构建；只有全盘构建也失败才进入错误态。
+                        self.startBuild(quickFirst: false, useSavedRoots: false)
+                        return
+                    }
+                    self.refreshStatsSync(syncWatcher: true)
+                    appDelegate?.didFinishIndexBuild()
+                    if status == 0 {
+                        self.reloadAfterBuild()
                         self.flashFeedback(symbol: "checkmark.circle.fill", tint: .systemGreen)
                     } else {
                         self.hudError = true
@@ -1781,6 +2130,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         } catch {
             buildProcess = nil
             refreshStatsSync()
+            appDelegate?.syncIndexWatcher()
             hudError = true
             showErrorState()
             updateHUD()
@@ -1927,6 +2277,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
             cell.identifier = ident
         }
         cell.configure(item: results[row])
+        maybeLoadMore(forRow: row)
         return cell
     }
 
@@ -1953,9 +2304,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var hotKeyRefs: [EventHotKeyRef] = []
     var eventHandlerRef: EventHandlerRef?
     let searchWC = SearchWindowController()
+    let watcher = IndexWatcher()
+    var refreshDebounce: DispatchWorkItem?
+    var suppressAutoRefreshUntil = Date.distantPast
 
     private var isAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+    }
+
+    var autoRefreshEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: "clingx.autoRefresh") == nil { return true }
+            return UserDefaults.standard.bool(forKey: "clingx.autoRefresh")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "clingx.autoRefresh") }
+    }
+
+    func syncIndexWatcher() {
+        guard autoRefreshEnabled, let st = searchWC.stats, st.exists else {
+            stopIndexWatcher()
+            return
+        }
+        let fm = FileManager.default
+        var paths = st.roots.filter { fm.fileExists(atPath: $0) }.map(canonicalWatchPath)
+        if paths.isEmpty { paths = [canonicalWatchPath(NSHomeDirectory())] }
+        var seen = Set<String>()
+        paths = paths.filter { seen.insert($0).inserted }
+        var ignored: [String] = []
+        if !st.db.isEmpty {
+            let dir = (st.db as NSString).deletingLastPathComponent
+            if !dir.isEmpty { ignored.append(canonicalWatchPath(dir)) }
+        }
+        // 临时目录和扫描时跳过的目录不会改变索引；FSEvents 报告规范路径，
+        // 因此统一解析符号链接后再比较。若用户显式把索引根设在其中，则保留监听。
+        let skipLike = [NSTemporaryDirectory(), "/private/var/folders", "/private/tmp",
+                        "/System/Volumes", "/Volumes", "/dev"]
+        for raw in skipLike {
+            let ig = canonicalWatchPath(raw)
+            if ig.isEmpty || ig == "/" { continue }
+            if paths.contains(where: { $0 == ig || $0.hasPrefix(ig + "/") }) { continue }
+            ignored.append(ig)
+        }
+        var seenIgnored = Set<String>()
+        ignored = ignored.filter { seenIgnored.insert($0).inserted }
+        if watcher.matches(paths: paths, ignored: ignored) { return }
+        watcher.start(paths: paths, ignored: ignored) { [weak self] in
+            DispatchQueue.main.async { self?.scheduleAutoRefresh() }
+        }
+    }
+
+    func stopIndexWatcher() {
+        refreshDebounce?.cancel()
+        refreshDebounce = nil
+        watcher.stop()
+    }
+
+    func scheduleAutoRefresh() {
+        guard autoRefreshEnabled else { return }
+        refreshDebounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.autoRefreshNow() }
+        refreshDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+    }
+
+    func autoRefreshNow() {
+        guard autoRefreshEnabled else { return }
+        if Date() < suppressAutoRefreshUntil { return }
+        if searchWC.buildProcess != nil {
+            scheduleAutoRefresh()
+            return
+        }
+        guard let st = searchWC.stats, st.exists else { return }
+        searchWC.startBuild()
+    }
+
+    func willStartIndexBuild() {
+        refreshDebounce?.cancel()
+        refreshDebounce = nil
+        watcher.stop()
+    }
+
+    func didFinishIndexBuild() {
+        suppressAutoRefreshUntil = Date().addingTimeInterval(3)
+        syncIndexWatcher()
     }
 
     func ensureDefaultConfig() {
@@ -1966,6 +2397,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               let data = try? Data(contentsOf: bundled) else { return }
         try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: .atomic)
+    }
+
+    func formatHotkey(_ raw: String) -> String {
+        let parts = raw.lowercased().split(separator: "+")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        var out = ""
+        var key = ""
+        for part in parts {
+            switch part {
+            case "cmd", "command", "⌘": out += "⌘"
+            case "opt", "option", "alt", "⌥": out += "⌥"
+            case "ctrl", "control", "⌃": out += "⌃"
+            case "shift", "⇧": out += "⇧"
+            case "space": key = "Space"
+            case "return", "enter": key = "↩"
+            case "escape", "esc": key = "Esc"
+            case "tab": key = "⇥"
+            default: key = part.uppercased()
+            }
+        }
+        return out + key
+    }
+
+    func primaryInputHotkeyLabel() -> String {
+        if let f = filters.first(where: { $0.input && !$0.hotkey.isEmpty }) {
+            let label = formatHotkey(f.hotkey)
+            if !label.isEmpty { return label }
+        }
+        return "⌥Space"
+    }
+
+    /// 首次启动的一次性引导；主搜索面板仍保持零文字约束。
+    func showOnboardingIfNeeded() {
+        let args = CommandLine.arguments
+        if args.contains("--no-onboarding") { return }
+        let force = args.contains("--onboarding")
+            || ProcessInfo.processInfo.environment["CLINGX_ONBOARDING"] == "1"
+        if !force {
+            guard isAppBundle else { return }
+            if UserDefaults.standard.bool(forKey: "clingx.onboardingSeen") { return }
+        }
+        guard searchWC.panel.isVisible else { return }
+        let hotkey = primaryInputHotkeyLabel()
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "欢迎使用 clingx"
+        alert.informativeText = """
+        在搜索框输入文件名、扩展名或路径片段，结果会立即出现。
+
+        • ↑ / ↓ 选择结果，回车打开
+        • ⌘R 在访达中显示，⌘C 复制路径
+        • \(hotkey) 随时呼出，Esc 收起
+        • 菜单栏的放大镜图标可重建索引、开启自动刷新和登录时启动
+        """
+        alert.addButton(withTitle: "开始使用")
+        let finish: () -> Void = { [weak self] in
+            if !force {
+                UserDefaults.standard.set(true, forKey: "clingx.onboardingSeen")
+            }
+            self?.searchWC.panel.makeFirstResponder(self?.searchWC.searchField)
+        }
+        alert.beginSheetModal(for: searchWC.panel) { _ in finish() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1991,20 +2484,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
         reloadConfig()
+        searchWC.refreshStatsAsync()
 
         let args = CommandLine.arguments
+        let forceOnboarding = !args.contains("--no-onboarding")
+            && (args.contains("--onboarding")
+                || ProcessInfo.processInfo.environment["CLINGX_ONBOARDING"] == "1")
         if let idx = args.firstIndex(of: "--query"), idx + 1 < args.count {
             let query = args[idx + 1]
             DispatchQueue.main.async { [weak self] in
                 self?.searchWC.show(initialQuery: query)
             }
-        } else if args.contains("--show") || isAppBundle {
+        } else if args.contains("--show") || isAppBundle || forceOnboarding {
             DispatchQueue.main.async { [weak self] in
                 self?.searchWC.show(initialQuery: "")
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.searchWC.prewarm()
+        }
+        let wantsOnboarding = isAppBundle || forceOnboarding
+        if wantsOnboarding {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.showOnboardingIfNeeded()
+            }
         }
     }
 
@@ -2018,6 +2521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        watcher.stop()
         searchWC.shutdown()
     }
 
@@ -2104,12 +2608,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let reloadItem = NSMenuItem(title: "重新加载配置", action: #selector(reloadClicked(_:)), keyEquivalent: "")
         reloadItem.target = self
         menu.addItem(reloadItem)
+        if isAppBundle {
+            let loginItem = NSMenuItem(title: "登录时启动", action: #selector(toggleLoginItem(_:)), keyEquivalent: "")
+            loginItem.target = self
+            loginItem.tag = 902
+            menu.addItem(loginItem)
+        }
+        let autoItem = NSMenuItem(title: "索引变化时自动刷新", action: #selector(toggleAutoRefresh(_:)), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.tag = 903
+        menu.addItem(autoItem)
         menu.addItem(.separator())
         let infoItem = NSMenuItem(title: "索引：…", action: nil, keyEquivalent: "")
         infoItem.isEnabled = false
         infoItem.tag = 900
         menu.addItem(infoItem)
         updateIndexMenuItem()
+        updateLoginItemMenuItem()
+        updateAutoRefreshMenuItem()
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: "退出 clingx 热键", action: #selector(quitClicked(_:)), keyEquivalent: "q")
         quitItem.target = self
@@ -2133,11 +2649,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func updateLoginItemMenuItem() {
+        guard let item = menu.item(withTag: 902) else { return }
+        switch SMAppService.mainApp.status {
+        case .enabled:
+            item.state = .on
+        case .requiresApproval:
+            item.state = .mixed
+        default:
+            item.state = .off
+        }
+    }
+
+    func updateAutoRefreshMenuItem() {
+        guard let item = menu.item(withTag: 903) else { return }
+        item.state = autoRefreshEnabled ? .on : .off
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         if searchWC.stats == nil {
             searchWC.refreshStatsSync()
         }
         updateIndexMenuItem()
+        updateLoginItemMenuItem()
+        updateAutoRefreshMenuItem()
         searchWC.refreshStatsAsync()
     }
 
@@ -2155,6 +2690,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func reloadClicked(_ sender: Any?) {
         reloadConfig()
+    }
+
+    @objc func toggleLoginItem(_ sender: Any?) {
+        let service = SMAppService.mainApp
+        do {
+            switch service.status {
+            case .enabled:
+                try service.unregister()
+            case .requiresApproval:
+                SMAppService.openSystemSettingsLoginItems()
+            default:
+                try service.register()
+            }
+        } catch {
+            FileHandle.standardError.write(Data("clingx: 登录项设置失败：\(error.localizedDescription)\n".utf8))
+        }
+        if service.status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+        }
+        updateLoginItemMenuItem()
+    }
+
+    @objc func toggleAutoRefresh(_ sender: Any?) {
+        autoRefreshEnabled.toggle()
+        updateAutoRefreshMenuItem()
+        if autoRefreshEnabled {
+            syncIndexWatcher()
+        } else {
+            stopIndexWatcher()
+        }
     }
 
     @objc func quitClicked(_ sender: Any?) {

@@ -116,6 +116,94 @@ pub fn spotlight_group(group: &ContentGroup, roots: Option<&[String]>) -> HashSe
     parse_nul_set(&out.stdout)
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// 环境变量列表：内部用 \x1e 分隔（CLI 传入）；否则按换行或冒号分隔。
+fn split_env_list(value: &str) -> Vec<String> {
+    let parts: Vec<&str> = if value.contains('\u{1e}') {
+        value.split('\u{1e}').collect()
+    } else if value.contains('\n') {
+        value.split('\n').collect()
+    } else {
+        value.split(':').collect()
+    };
+    parts
+        .into_iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| crate::query::normalize_path(&crate::index::expand_user(p)))
+        .collect()
+}
+
+/// ripgrep 额外参数：\x1e 分隔或按行（CLI）；否则按 shell 引号拆分。
+fn split_env_args(value: &str) -> Vec<String> {
+    if value.is_empty() {
+        return Vec::new();
+    }
+    if value.contains('\u{1e}') {
+        return value
+            .split('\u{1e}')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+    }
+    if value.contains('\n') {
+        return value
+            .lines()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars().peekable();
+    let mut has_token = false;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    has_token = true;
+                } else if c == '\\' {
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                        has_token = true;
+                    }
+                } else if c.is_whitespace() {
+                    if has_token || !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                } else {
+                    cur.push(c);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn rg_files(term: &str, roots: &[String], rg: &str) -> HashSet<String> {
     let mut cmd = Command::new(rg);
     cmd.args([
@@ -126,14 +214,30 @@ fn rg_files(term: &str, roots: &[String], rg: &str) -> HashSet<String> {
         "--hidden",
         "--no-ignore",
         "--no-messages",
-        "--max-filesize",
-        "64M",
-        "-e",
-        term,
-        "--",
     ]);
+    let max_size = env_nonempty("CLINGX_DEEP_MAX_SIZE").unwrap_or_else(|| "64M".to_string());
+    let lower = max_size.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "0" | "off" | "none" | "unlimited") {
+        cmd.arg("--max-filesize").arg(&max_size);
+    }
+    if let Ok(extra) = env::var("CLINGX_RG_ARGS") {
+        for arg in split_env_args(&extra) {
+            cmd.arg(arg);
+        }
+    }
+    cmd.arg("-e").arg(term).arg("--");
     if roots.is_empty() {
-        cmd.arg(crate::index::home_dir());
+        let env_roots = env::var("CLINGX_DEEP_ROOTS")
+            .ok()
+            .map(|v| split_env_list(&v))
+            .unwrap_or_default();
+        if env_roots.is_empty() {
+            cmd.arg(crate::index::home_dir());
+        } else {
+            for r in env_roots {
+                cmd.arg(r);
+            }
+        }
     } else {
         for r in roots {
             cmd.arg(r);

@@ -6,8 +6,9 @@ Everything 兼容语法：
 - 普通词 = 名称子串匹配（大小写不敏感）；含 `*` / `?` 时整名通配
 - 词里含 `/` 或 `\\` = 匹配完整路径（子串；含通配符时整路径通配）
 - 函数：ext: file: folder: type: size: dm:/datemodified: dc:/datecreated: da:/dateaccessed:
-  regex: dupe:/sizedupe: path: wfn: content: in: fuzzy:
-- 未支持的 Everything 函数（case: nocase: unique: 等）产生警告并永不匹配
+  regex: dupe:/sizedupe:/unique: case:/nocase: startwith: endwith: empty: attrib:
+  path: wfn: content: in: fuzzy:
+- 未支持的 Everything 函数（runcount: nopath: parent: 等）产生警告并永不匹配
 """
 
 from __future__ import annotations
@@ -78,6 +79,21 @@ class Fuzzy:
 
 
 @dataclass(frozen=True)
+class NameStartsWith:
+    text: str
+
+
+@dataclass(frozen=True)
+class NameEndsWith:
+    text: str
+
+
+@dataclass(frozen=True)
+class CaseSensitive:
+    child: object = None
+
+
+@dataclass(frozen=True)
 class PathContains:
     text: str
 
@@ -139,6 +155,22 @@ class Dupe:
 
 
 @dataclass(frozen=True)
+class Unique:
+    mode: str = "default"
+
+
+@dataclass(frozen=True)
+class Empty:
+    pass
+
+
+@dataclass(frozen=True)
+class Attrib:
+    require_dir: bool | None = None
+    require_hidden: bool | None = None
+
+
+@dataclass(frozen=True)
 class InDirs:
     dirs: tuple
 
@@ -162,7 +194,7 @@ def _has_name_filter_node(node) -> bool:
         return any(_has_name_filter_node(c) for c in node.children)
     if isinstance(node, Or):
         return any(_has_name_filter_node(c) for c in node.children)
-    if isinstance(node, Not):
+    if isinstance(node, (Not, CaseSensitive)):
         return _has_name_filter_node(node.child)
     if isinstance(node, (Content, InDirs)):
         return False
@@ -224,9 +256,9 @@ class Query:
             if isinstance(node, (And, Or)):
                 for c in node.children:
                     walk(c)
-            elif isinstance(node, Not):
+            elif isinstance(node, (Not, CaseSensitive)):
                 walk(node.child)
-            elif isinstance(node, Dupe):
+            elif isinstance(node, (Dupe, Unique)):
                 if node.mode not in out:
                     out.append(node.mode)
 
@@ -237,7 +269,7 @@ class Query:
         def walk(node) -> bool:
             if isinstance(node, (And, Or)):
                 return any(walk(c) for c in node.children)
-            if isinstance(node, Not):
+            if isinstance(node, (Not, CaseSensitive)):
                 return walk(node.child)
             return isinstance(node, (DateCreated, DateAccessed))
 
@@ -257,6 +289,26 @@ def unquote(token: str) -> str:
     if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
         return token[1:-1]
     return token
+
+
+def _allows_angle(text: str, start: int) -> bool:
+    n = len(text)
+    k = start
+    while True:
+        name = []
+        while k < n and len(name) < 12 and text[k].isascii() and text[k].isalnum():
+            name.append(text[k])
+            k += 1
+        if k >= n or text[k] != ":":
+            return False
+        lower = "".join(name).lower()
+        if lower in ("size", "dm", "datemodified", "dc", "datecreated", "da", "dateaccessed",
+                     "regex", "path", "wfn", "startwith", "endwith"):
+            return True
+        if lower in ("case", "nocase"):
+            k += 1
+            continue
+        return False
 
 
 def tokenize(text: str):
@@ -294,16 +346,7 @@ def tokenize(text: str):
             i = j + 1 if j < n else n
             continue
         # 普通词；size:/dm:/datemodified: 参数允许以 < > 比较符开头，不当作分组符
-        allow_angle = False
-        k = i
-        name = []
-        while k < n and len(name) < 12 and text[k].isascii() and text[k].isalnum():
-            name.append(text[k])
-            k += 1
-        if k < n and text[k] == ":" and "".join(name).lower() in (
-            "size", "dm", "datemodified", "dc", "datecreated", "da", "dateaccessed"
-        ):
-            allow_angle = True
+        allow_angle = _allows_angle(text, i)
         buf = []
         in_quotes = False
         while i < n:
@@ -675,19 +718,27 @@ def _path_glob_pattern(norm: str) -> str:
     return "*" + norm
 
 
-def _classify_term(raw_in: str, allow_wildcards: bool):
+def _apply_case(node, case_sensitive: bool):
+    if case_sensitive and not is_empty_and(node):
+        return CaseSensitive(child=node)
+    return node
+
+
+def _classify_term(raw_in: str, allow_wildcards: bool, case_sensitive: bool = False):
     raw = unquote(raw_in)
     if not raw:
         return And(())
-    lowered = raw.lower()
-    if "/" in lowered or "\\" in lowered:
-        norm = _normalize_path_term(raw)
+    if "/" in raw or "\\" in raw:
+        norm = raw.replace("\\", "/") if case_sensitive else _normalize_path_term(raw)
         if allow_wildcards and _has_wildcard(norm):
-            return PathGlob(pattern=_path_glob_pattern(norm))
-        return PathContains(text=norm)
-    if allow_wildcards and _has_wildcard(lowered):
-        return NameGlob(pattern=lowered)
-    return NameContains(text=lowered)
+            node = PathGlob(pattern=_path_glob_pattern(norm))
+        else:
+            node = PathContains(text=norm)
+    elif allow_wildcards and _has_wildcard(raw):
+        node = NameGlob(pattern=raw if case_sensitive else raw.lower())
+    else:
+        node = NameContains(text=raw if case_sensitive else raw.lower())
+    return _apply_case(node, case_sensitive)
 
 
 def _arg_is_quoted(arg: str) -> bool:
@@ -695,27 +746,43 @@ def _arg_is_quoted(arg: str) -> bool:
     return len(a) >= 2 and a[0] == '"' and a[-1] == '"'
 
 
-def _arg_term(arg: str):
-    return _classify_term(arg, not _arg_is_quoted(arg))
-
-
-# Rust 的 regex crate 不支持环视和反向引用；Python 侧提前拒绝，两端警告一致。
-_RUST_REGEX_UNSUPPORTED = re.compile(r"\(\?(?:=|!|<=|<!|>|P=)|\\[1-9]")
-
-
-def _rust_regex_unsupported(pat: str) -> bool:
-    return bool(_RUST_REGEX_UNSUPPORTED.search(pat))
+def _arg_term(arg: str, case_sensitive: bool = False):
+    return _classify_term(arg, not _arg_is_quoted(arg), case_sensitive)
 
 
 UNSUPPORTED_FUNCS = {
-    "case", "nocase", "unique", "distinct", "empty", "attrib", "runcount",
-    "startwith", "endwith", "nopath", "parent", "child", "depth", "len",
+    "runcount", "nopath", "parent", "child", "depth", "len",
 }
 KNOWN_FUNCS = {
     "ext", "file", "files", "folder", "folders", "type", "size",
     "dm", "datemodified", "dc", "datecreated", "da", "dateaccessed",
     "regex", "dupe", "sizedupe", "path", "wfn", "content", "in", "fuzzy",
+    "case", "nocase", "unique", "distinct", "empty", "attrib",
+    "startwith", "endwith",
 } | UNSUPPORTED_FUNCS
+
+
+def _parse_attrib(arg: str):
+    require_dir = None
+    require_hidden = None
+    neg = False
+    saw = False
+    for ch in arg.strip().lower():
+        if ch in " ,;":
+            neg = False
+        elif ch in "!-":
+            neg = not neg
+        elif ch == "d":
+            require_dir = not neg
+            saw = True
+            neg = False
+        elif ch == "h":
+            require_hidden = not neg
+            saw = True
+            neg = False
+        else:
+            return None
+    return (require_dir, require_hidden) if saw else None
 
 
 class _Parser:
@@ -723,6 +790,7 @@ class _Parser:
         self.toks = toks
         self.pos = 0
         self.query = query
+        self.case_sensitive = False
 
     def peek(self):
         return self.toks[self.pos] if self.pos < len(self.toks) else None
@@ -787,7 +855,7 @@ class _Parser:
         if isinstance(t, tuple):
             kind, value = t
             if kind == "quoted":
-                return _classify_term(value, False)
+                return _classify_term(value, False, self.case_sensitive)
             if kind == "word":
                 return self.word_node(value)
             if kind == "bracket":
@@ -828,17 +896,34 @@ class _Parser:
 
     def word_node(self, w: str):
         if w.startswith("'"):
-            term = w[1:].lower()
-            if not term:
+            rest = w[1:]
+            if not rest:
                 return And(())
-            return NameContains(text=term)
+            term = rest if self.case_sensitive else rest.lower()
+            return _apply_case(NameContains(text=term), self.case_sensitive)
         colon = w.find(":")
         if colon <= 0:
-            return _classify_term(w, True)
+            return _classify_term(w, True, self.case_sensitive)
         prefix = w[:colon].lower()
         if prefix not in KNOWN_FUNCS:
-            return _classify_term(w, True)
+            return _classify_term(w, True, self.case_sensitive)
         arg = w[colon + 1:]
+        if prefix in ("case", "nocase"):
+            cs = prefix == "case"
+            self.case_sensitive = cs
+            if not arg:
+                return And(())
+            sub_colon = arg.find(":")
+            if sub_colon > 0 and arg[:sub_colon].lower() in KNOWN_FUNCS:
+                return self.word_node(arg)
+            return _classify_term(arg, True, cs)
+        if prefix in ("startwith", "endwith"):
+            a = unquote(arg)
+            if not a:
+                return And(())
+            text = a if self.case_sensitive else a.lower()
+            node = NameStartsWith(text=text) if prefix == "startwith" else NameEndsWith(text=text)
+            return _apply_case(node, self.case_sensitive)
         if prefix == "in":
             dirs = []
             for part in unquote(arg).split(","):
@@ -858,14 +943,14 @@ class _Parser:
         if prefix in ("folder", "folders"):
             items = [DirsOnly()]
             if arg:
-                n = _arg_term(arg)
+                n = _arg_term(arg, self.case_sensitive)
                 if not is_empty_and(n):
                     items.append(n)
             return And(tuple(items))
         if prefix in ("file", "files"):
             items = [FilesOnly()]
             if arg:
-                n = _arg_term(arg)
+                n = _arg_term(arg, self.case_sensitive)
                 if not is_empty_and(n):
                     items.append(n)
             return And(tuple(items))
@@ -881,22 +966,21 @@ class _Parser:
             a = unquote(arg)
             if not a:
                 return And(())
-            norm = _normalize_path_term(a)
-            if _has_wildcard(norm):
-                return PathGlob(pattern=_path_glob_pattern(norm))
-            return PathContains(text=norm)
+            norm = a.replace("\\", "/") if self.case_sensitive else _normalize_path_term(a)
+            node = (PathGlob(pattern=_path_glob_pattern(norm))
+                    if _has_wildcard(norm) else PathContains(text=norm))
+            return _apply_case(node, self.case_sensitive)
         if prefix == "wfn":
-            a = unquote(arg).lower()
+            a = unquote(arg) if self.case_sensitive else unquote(arg).lower()
             if not a:
                 return And(())
-            if _has_wildcard(a):
-                return NameGlob(pattern=a)
-            return NameExact(text=a)
+            node = NameGlob(pattern=a) if _has_wildcard(a) else NameExact(text=a)
+            return _apply_case(node, self.case_sensitive)
         if prefix == "fuzzy":
-            a = unquote(arg).lower()
+            a = unquote(arg) if self.case_sensitive else unquote(arg).lower()
             if not a:
                 return And(())
-            return Fuzzy(term=a)
+            return _apply_case(Fuzzy(term=a), self.case_sensitive)
         if prefix == "size":
             r = parse_size(unquote(arg))
             if r is None:
@@ -921,15 +1005,15 @@ class _Parser:
             pat = unquote(arg)
             if not pat:
                 return And(())
-            if _rust_regex_unsupported(pat):
-                self.warn(f"无法解析 regex: {pat}")
-                return Never()
             try:
-                compiled = re.compile(pat, re.IGNORECASE)
+                compiled = re.compile(pat, 0 if self.case_sensitive else re.IGNORECASE)
             except re.error:
                 self.warn(f"无法解析 regex: {pat}")
                 return Never()
-            return RegexPattern(pattern=pat, on_path="/" in pat, compiled=compiled)
+            return _apply_case(
+                RegexPattern(pattern=pat, on_path="/" in pat, compiled=compiled),
+                self.case_sensitive,
+            )
         if prefix == "dupe":
             a = unquote(arg).strip().lower()
             if a == "":
@@ -940,6 +1024,24 @@ class _Parser:
                 return Dupe(mode="size")
             self.warn(f"不支持的 dupe: 参数 {a}（支持 name / size）")
             return Never()
+        if prefix in ("unique", "distinct"):
+            a = unquote(arg).strip().lower()
+            if a == "":
+                return Unique(mode="default")
+            if a == "name":
+                return Unique(mode="name")
+            if a == "size":
+                return Unique(mode="size")
+            self.warn(f"不支持的 {prefix}: 参数 {a}（支持 name / size）")
+            return Never()
+        if prefix == "empty":
+            return Empty()
+        if prefix == "attrib":
+            parsed = _parse_attrib(arg)
+            if parsed is None:
+                self.warn(f"不支持的 attrib: {arg}（支持 d / h，可用 ! 取反）")
+                return Never()
+            return Attrib(require_dir=parsed[0], require_hidden=parsed[1])
         if prefix == "sizedupe":
             return Dupe(mode="size")
         self.warn(f"不支持函数 {prefix}:")
