@@ -15,6 +15,24 @@
 
 ## 安装
 
+### 双击安装（推荐，普通用户）
+
+1. 打开 [Releases](https://github.com/Yxuan18/clingx/releases/latest)。
+2. 任选一种安装方式：
+   - **拖入安装**：下载 `clingx-v0.3.0-macos-arm64.dmg`，双击打开，把 `clingx` 拖到 `Applications`。
+   - **安装包**：下载 `clingx-v0.3.0-macos-arm64.pkg`，双击并按提示安装到 `Applications`。
+3. 在「应用程序」里双击 `clingx`。首次启动会自动：
+   - 创建默认热键配置 `~/.config/clingx/filters.json`
+   - 打开搜索面板
+   - 若还没有索引，在后台自动建立全盘索引（右下角转圈；完成后回到放大镜图标）
+4. 菜单栏出现放大镜图标；关闭面板后程序仍在后台待命，按 `Option+Space` 呼出搜索。
+
+> 预构建包为 ad-hoc 签名、未公证。若系统提示「无法打开」或「未验证开发者」：在 Finder 中右键 `clingx` → 打开 → 再点「打开」，或到「系统设置 → 隐私与安全性」点「仍要打开」。目前只提供 macOS arm64（Apple Silicon）构建。
+>
+> 要索引 `~/Library` 等受保护目录时，到「系统设置 → 隐私与安全性 → 完全磁盘访问权限」勾选 `clingx`。
+
+### 源码安装（开发者）
+
 要求：
 
 - macOS 14+
@@ -29,8 +47,6 @@ cd clingx
 ./install.sh
 ```
 
-也可以直接下载 [Releases](https://github.com/Yxuan18/clingx/releases) 里的 macOS arm64 预构建包（ad-hoc 签名、未公证；如被 Gatekeeper 拦截，可右键打开或执行 `xattr -d com.apple.quarantine`；从源码构建仍是推荐方式）。
-
 `install.sh` 会：
 
 1. 用 `cargo build --release` 编译 Rust 核心，复制到 `bin/clingx`（没有 cargo 且没有已构建二进制时，回退到 `bin/clingx-py`）
@@ -39,6 +55,12 @@ cd clingx
 4. 若 `~/.config/clingx/filters.json` 不存在，从 `examples/filters.json` 复制一份
 
 确保 `~/.local/bin` 在 `PATH` 里（例如在 `~/.zshrc` 中加入 `export PATH="$HOME/.local/bin:$PATH"`），然后打开新终端。
+
+打包双击安装资产（DMG / PKG / ZIP，输出到 `dist/`）：
+
+```bash
+./packaging/build_macos_app.sh
+```
 
 ## 使用
 
@@ -194,6 +216,7 @@ clingx/
 ├── clingx/                # Python 参考实现（对拍 oracle，也作无 cargo 回退）
 │   ├── query.py / index.py / content.py / search.py / server.py / cli.py
 ├── helper/main.swift      # 菜单栏热键助手（Carbon 全局热键 + AppKit 结果窗口）
+├── packaging/             # 双击安装打包：make_icon.swift + build_macos_app.sh（生成 DMG/PKG/ZIP）
 ├── examples/filters.json  # 示例筛选配置
 ├── tests/                 # unittest：Python 单元测试 + Rust/Python 对拍测试
 ├── AGENTS.md / CLAUDE.md  # 项目指南（CLAUDE.md 仅导入 AGENTS.md）
@@ -226,7 +249,7 @@ clingx/
 - Python 回退路径在预筛不可用的查询（如只有 `[!old]`、`foo | [x]`、`regex:`、`dupe:`）下会逐行扫描整张表，大索引上比 Rust 慢；Rust 始终是主实现
 - 文件服务器不做 TLS、上传、删除、缩略图，也没有多用户隔离；zip 不压缩（STORED）
 - 索引统计里的 `built_at` 使用 UTC 时间（Python 版为本地时区）
-- 热键助手是菜单栏程序，不是完整 App 包；登录自启动需要自行添加 LaunchAgent，或在「系统设置 → 通用 → 登录项」里添加可执行文件
+- `clingx.app` 是菜单栏程序（`LSUIElement`，无 Dock 图标），关闭搜索面板后仍在后台；登录自启动需要在「系统设置 → 通用 → 登录项」添加它；预构建包为 ad-hoc 签名、未公证，且目前只有 macOS arm64 构建
 - 不提供 Cling 本体 Pro 功能的解锁；clingx 只是并行的独立工具
 
 ## 许可
@@ -235,7 +258,9 @@ MIT，见 [LICENSE](LICENSE)。Cling 及相关名称、程序的权利归 Low Te
 
 ## English
 
-`clingx` is a standalone, MIT-licensed companion to Cling for macOS. It does **not** modify Cling.app or bypass its Pro licensing; it reimplements four Pro-like capabilities with public macOS APIs:
+`clingx` is a standalone, MIT-licensed companion to Cling for macOS. It does **not** modify Cling.app or bypass its Pro licensing; it reimplements four Pro-like capabilities with public macOS APIs.
+
+**Double-click install (recommended for non-developers):** download `clingx-v0.3.0-macos-arm64.dmg` (drag `clingx` to Applications) or the `.pkg` installer from [Releases](https://github.com/Yxuan18/clingx/releases/latest), then launch `clingx` from Applications. On first launch it creates default hotkeys, opens the search panel, and builds the index automatically. Prebuilt binaries are ad-hoc signed and not notarized; if macOS blocks the first launch, right-click → Open or use System Settings → Privacy & Security → Open Anyway. Only macOS arm64 (Apple Silicon) is provided.
 
 - **Full-disk index** — `clingx index build`, then `clingx search <query>` (compact mmap'd binary index with mtime/atime/btime, ~262 MB for 1.57M entries; Everything-compatible query syntax: AND/OR/NOT, `<...>` grouping, quotes, `*`/`?` wildcards, path terms like `SEC/`, `ext:` `file:` `folder:` `type:` `size:` `dm:` `dc:` `da:` `regex:` `dupe:` `sizedupe:` `path:` `wfn:`, plus clingx extensions `in:`, `fuzzy:`, `[content]`)
 - **Content search** — `[alpha beta]`, `[a|b]`, `[!x]` via Spotlight (`mdfind`), or `--deep` via ripgrep

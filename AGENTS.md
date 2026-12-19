@@ -44,6 +44,14 @@ $HOME/.cargo/bin/cargo test --manifest-path rust/Cargo.toml
 
 构建脚本必须保持**原子替换**（先写 `.new` 再 `mv -f`）：直接覆盖正在运行的 helper/engine 映射的可执行文件 inode 会导致进程被系统杀掉或签名失效。
 
+打包双击安装/运行资产（生成到 `dist/`，不入库）：
+
+```bash
+./packaging/build_macos_app.sh
+```
+
+脚本会构建 `clingx.app`（菜单栏程序，内含 `Contents/Resources/clingx`、`filters.json` 与 App 图标），做 ad-hoc 签名，输出 `dist/clingx-vX.Y.Z-macos-arm64.dmg`（拖入 Applications）、`.pkg`（双击安装到 Applications）、`.zip` 与 `SHA256SUMS`。当前没有 Developer ID 证书：产物未公证，首次打开需要右键 → 打开或系统设置里放行；发布说明必须如实注明。
+
 ## 行为契约（修改时必须保持）
 
 - **搜索 JSON**：`{"query","count","total","elapsedMs","results","warnings"?}`。`count` 是返回条数，`total` 是全部匹配数。`--all`（CLI）与 `"all": true`（engine）收集全部结果。
@@ -52,6 +60,7 @@ $HOME/.cargo/bin/cargo test --manifest-path rust/Cargo.toml
 - **索引**：v2 头部 192 字节（v1 为 128 字节，仍需可读）；布局变更要升版本并保留旧版读取或明确迁移路径。索引路径可用 `CLINGX_DB` 覆盖，默认 `~/Library/Application Support/clingx/index.bin`。
 - **Helper 搜索路径**：普通查询走持久 engine（失败重试一次，不可用回退一次性 CLI）；`[词]` / `content:` 等可能耗时的内容查询直接走一次性 CLI，避免阻塞引擎队列。隐藏面板或退出时取消在途搜索并关闭引擎管道。
 - **结果上限**：helper 先取 200 条并显示总数；匹配 ≤5,000 时 120 ms 空闲后自动拉全；5,001–50,000 显示数字比例并可点图标展开；>50,000 只显示前 200 并保留数字比例，避免把数十万条结果（上百 MB JSON）拉进界面。
+- **App 双击模式**：`clingx.app` 是 `LSUIElement` 菜单栏程序。`resolveClingxBinary()` 在 `CLINGX_BIN` 之后优先检查 `Bundle.main.resourceURL/clingx`；首次启动从 `Resources/filters.json` 创建 `~/.config/clingx/filters.json`，自动打开搜索面板；`refreshStatsSync/Async` 完成后由 `maybeAutoBuild()` 在索引缺失时自动触发一次 `index build`；再次双击走 `applicationShouldHandleReopen` 打开已有面板。开发用裸二进制不受这些 app-bundle 分支影响。
 - **零文字界面（硬约束）**：搜索面板不出现占位提示、说明句、状态文案、文字按钮、Tooltip、示例 chips 或引导弹窗。操作意图只用空间布局、SF Symbols 图标、数字和即时微交互（悬停、转圈、对勾、警告图标）表达。例外：文件名/路径/大小/时间等结果数据，以及 macOS 标准右键菜单和菜单栏菜单文字；不可见的辅助功能标签允许。不要重新引入解释性文字，除非用户明确要求。
 - **右键菜单**：标准 macOS 菜单项文字保留（HIG/辅助功能），可附 SF Symbols；多选时对全部选中项生效。
 
@@ -68,7 +77,7 @@ $HOME/.cargo/bin/cargo test --manifest-path rust/Cargo.toml
 
 1. 同步版本号（`rust/Cargo.toml`、`clingx/__init__.py`）和 `README.md`。
 2. 运行 Rust + Python 全量测试与构建。
-3. 更新 `README.md` 中的变更/安装说明；确认没有私有信息与构建产物。
-4. 提交并推送，创建并推送标签 `vX.Y.Z`。
-5. 构建 release 资产（macOS arm64）：打包 `clingx`、`ClingXHelper`、`README.md`、`LICENSE` 为 `clingx-vX.Y.Z-macos-arm64.tar.gz`，生成 `SHA256SUMS`，用 `gh release create vX.Y.Z --title vX.Y.Z --notes-file …` 发布。
-6. 发布说明中注明二进制为 ad-hoc 签名、非公证；用户可从源码构建，或按需移除 quarantine 属性。
+3. 运行 `./packaging/build_macos_app.sh`，验证 `clingx.app` 可启动、内置 `Resources/clingx` 可被 helper 调用、`codesign --verify --deep --strict` 通过、DMG 内是 app + Applications 符号链接、PKG 展开后 app 签名有效。
+4. 更新 `README.md` 中的变更/安装说明；确认没有私有信息、`dist/`、构建产物进仓库。
+5. 提交并推送，创建并推送标签 `vX.Y.Z`。
+6. 用 `gh release create vX.Y.Z --title vX.Y.Z --notes-file … dist/clingx-vX.Y.Z-macos-arm64.dmg dist/clingx-vX.Y.Z-macos-arm64.pkg dist/clingx-vX.Y.Z-macos-arm64.zip dist/SHA256SUMS` 发布；说明中注明 macOS arm64、ad-hoc 签名、未公证，以及首次打开的系统放行步骤。

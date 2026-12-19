@@ -154,6 +154,12 @@ func resolveClingxBinary() -> String? {
        fm.isExecutableFile(atPath: env) {
         return env
     }
+    if let res = Bundle.main.resourceURL {
+        let bundled = res.appendingPathComponent("clingx").path
+        if fm.isExecutableFile(atPath: bundled) {
+            return bundled
+        }
+    }
     if let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() {
         let sibling = exe.deletingLastPathComponent().appendingPathComponent("clingx").path
         if fm.isExecutableFile(atPath: sibling) {
@@ -933,8 +939,10 @@ final class EmptyStateView: NSView {
         NSLayoutConstraint.activate([
             symbolView.widthAnchor.constraint(equalToConstant: 46),
             symbolView.heightAnchor.constraint(equalToConstant: 46),
-            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
     }
 
@@ -1076,6 +1084,8 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
     var canExpandAll = false
     var hudError = false
     var feedbackToken = 0
+    var autoBuildIfMissing = false
+    private var didAutoBuild = false
     let autoShowAllLimit = 5_000
     let manualShowAllLimit = 50_000
 
@@ -1471,6 +1481,13 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         updateHUD()
     }
 
+    func maybeAutoBuild() {
+        guard autoBuildIfMissing, !didAutoBuild, buildProcess == nil,
+              let st = stats, !st.exists, resolveClingxBinary() != nil else { return }
+        didAutoBuild = true
+        startBuild()
+    }
+
     func refreshStatsSync() {
         guard let binary = resolveClingxBinary() else {
             statsToken += 1
@@ -1483,6 +1500,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         statsRefreshInFlight = false
         stats = fetchIndexStats(binary: binary)
         applyStatsToUI()
+        maybeAutoBuild()
     }
 
     func refreshStatsAsync() {
@@ -1500,6 +1518,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
             self.statsRefreshInFlight = false
             self.stats = st
             self.applyStatsToUI()
+            self.maybeAutoBuild()
         }
     }
 
@@ -1935,9 +1954,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var eventHandlerRef: EventHandlerRef?
     let searchWC = SearchWindowController()
 
+    private var isAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+    }
+
+    func ensureDefaultConfig() {
+        let url = configURL()
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: url.path),
+              let bundled = Bundle.main.url(forResource: "filters", withExtension: "json"),
+              let data = try? Data(contentsOf: bundled) else { return }
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         appDelegate = self
         NSApp.setActivationPolicy(.accessory)
+        if isAppBundle {
+            searchWC.autoBuildIfMissing = true
+        }
+        ensureDefaultConfig()
         installHotKeyHandler()
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -1961,7 +1998,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { [weak self] in
                 self?.searchWC.show(initialQuery: query)
             }
-        } else if args.contains("--show") {
+        } else if args.contains("--show") || isAppBundle {
             DispatchQueue.main.async { [weak self] in
                 self?.searchWC.show(initialQuery: "")
             }
@@ -1969,6 +2006,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.searchWC.prewarm()
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            let current = searchWC.searchField.stringValue
+            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            searchWC.show(initialQuery: trimmed.isEmpty ? "" : current)
+        }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
