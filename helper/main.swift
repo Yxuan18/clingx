@@ -149,6 +149,39 @@ func runCheckConfig() -> Int32 {
     return res.errors.isEmpty ? 0 : 1
 }
 
+func runSelfTests() -> Int32 {
+    var failures = 0
+    var count = 0
+    func check(_ cond: Bool, _ name: String) {
+        count += 1
+        if cond {
+            print("  ✓ \(name)")
+        } else {
+            failures += 1
+            print("  ✗ \(name)")
+        }
+    }
+    check(isNewerVersion("0.5.0", than: "0.4.0"), "newer major-minor")
+    check(isNewerVersion("0.4.10", than: "0.4.9"), "newer numeric patch")
+    check(!isNewerVersion("0.4.0", than: "0.4.0"), "same not newer")
+    check(!isNewerVersion("0.3.9", than: "0.4.0"), "older not newer")
+    check(isNewerVersion("0.5.0-beta", than: "0.4.0"), "prerelease suffix")
+    check(isNewerVersion("V1.2.3", than: "1.2.0"), "uppercase V prefix")
+    check(isNewerVersion("release-1.2.3-beta", than: "1.2.0"), "release- prefix")
+    check(!isNewerVersion("nightly", than: "0.4.0"), "unparseable tag not newer")
+    check(isContentSearchQuery("[alpha]"), "bracket content")
+    check(isContentSearchQuery("content:foo"), "content: prefix")
+    check(isContentSearchQuery("name [x | y]"), "bracket after space")
+    check(!isContentSearchQuery("foo[bar]"), "bracket without separator is literal")
+    check(!isContentSearchQuery("report .pdf"), "plain query")
+    if failures == 0 {
+        print("self-test: \(count) passed")
+        return 0
+    }
+    print("self-test: \(failures) failed")
+    return 1
+}
+
 // MARK: - 定位 clingx 二进制与索引状态
 
 func resolveClingxBinary() -> String? {
@@ -186,6 +219,85 @@ func resolveClingxBinary() -> String? {
     return nil
 }
 
+func isContentSearchQuery(_ query: String) -> Bool {
+    if query.lowercased().contains("content:") { return true }
+    var prev: Character = " "
+    for ch in query {
+        if ch == "[", prev.isWhitespace || prev == "|" || prev == "<" || prev == ">" || prev == "!" {
+            return true
+        }
+        prev = ch
+    }
+    return false
+}
+
+func appVersionString() -> String {
+    if let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+       !v.isEmpty {
+        return v
+    }
+    if let binary = resolveClingxBinary() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: binary)
+        p.arguments = ["--version"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            if let s = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) {
+                if let last = s.split(separator: " ").last, last.first?.isNumber == true {
+                    return String(last)
+                }
+            }
+        } catch {}
+    }
+    return "0.0.0"
+}
+
+func versionParts(_ raw: String) -> [Int] {
+    let chars = Array(raw)
+    var i = 0
+    while i < chars.count {
+        guard chars[i].isNumber else { i += 1; continue }
+        var parts: [Int] = []
+        var num = ""
+        var j = i
+        while j < chars.count {
+            let ch = chars[j]
+            if ch.isNumber {
+                num.append(ch)
+                j += 1
+            } else if ch == "." {
+                parts.append(Int(num) ?? 0)
+                num = ""
+                j += 1
+            } else {
+                break
+            }
+        }
+        if !num.isEmpty { parts.append(Int(num) ?? 0) }
+        return parts
+    }
+    return []
+}
+
+func isNewerVersion(_ remote: String, than current: String) -> Bool {
+    let r = versionParts(remote)
+    let c = versionParts(current)
+    guard !r.isEmpty else { return false }
+    let n = max(r.count, c.count)
+    for i in 0..<n {
+        let rv = i < r.count ? r[i] : 0
+        let cv = i < c.count ? c[i] : 0
+        if rv != cv { return rv > cv }
+    }
+    return false
+}
+
 struct IndexStats {
     var exists: Bool
     var files: Int
@@ -195,106 +307,114 @@ struct IndexStats {
     var db: String = ""
 }
 
-/// FSEvents 返回的是解析过符号链接的规范路径（例如 `/private/var/...`），
-/// 而 `NSTemporaryDirectory()`、统计里的根目录可能是 `/var/...` 或带尾斜杠。
-private func canonicalWatchPath(_ path: String) -> String {
-    guard !path.isEmpty else { return path }
-    // Foundation 的 resolvingSymlinksInPath() 在本机不会把 /var、/tmp 解析到
-    // /private/...，必须用 POSIX realpath 才能和 FSEvents 的规范路径对上。
-    if let resolved = realpath(path, nil) {
-        let p = String(cString: resolved)
-        free(resolved)
-        return p
-    }
-    var p = URL(fileURLWithPath: path).standardizedFileURL.path
-    while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
-    return p
-}
-
-/// 监听文件系统变化（FSEvents）：稳定防抖后由 AppDelegate 触发重建。
-final class IndexWatcher {
-    private var stream: FSEventStreamRef?
-    private let queue = DispatchQueue(label: "com.clingx.fsevents", qos: .utility)
-    private var ignoredPrefixes: [String] = []
-    private var watchPaths: [String] = []
-    private var onChange: (() -> Void)?
+/// Rust `clingx watch` 守护进程客户端：FSEvents 监听、防抖和重建都在 Rust 内完成，
+/// helper 只负责启动/停止进程并消费 stdout 逐行 JSON 事件。
+final class RustIndexWatcher {
+    private var process: Process?
+    private var outPipe: Pipe?
+    private var buffer = Data()
+    private var key = ""
+    private var generation = 0
+    private var onBuildStart: (() -> Void)?
+    private var onBuildDone: ((Bool, String) -> Void)?
+    private var onExit: (() -> Void)?
     private(set) var isRunning = false
 
-    func matches(paths: [String], ignored: [String]) -> Bool {
-        isRunning && watchPaths == paths && ignoredPrefixes == ignored
+    func matches(key: String) -> Bool {
+        isRunning && self.key == key && (process?.isRunning ?? false)
     }
 
-    func start(paths: [String], ignored: [String], onChange: @escaping () -> Void) {
+    func start(binary: String, arguments: [String], key: String,
+               onBuildStart: @escaping () -> Void,
+               onBuildDone: @escaping (Bool, String) -> Void,
+               onExit: @escaping () -> Void) {
         stop()
-        let existing = paths.filter { FileManager.default.fileExists(atPath: $0) }
-        guard !existing.isEmpty else { return }
-        watchPaths = existing
-        ignoredPrefixes = ignored
-        self.onChange = onChange
-        var context = FSEventStreamContext(
-            version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
-            copyDescription: nil
-        )
-        let flags: FSEventStreamCreateFlags = UInt32(
-            kFSEventStreamCreateFlagFileEvents |
-            kFSEventStreamCreateFlagNoDefer |
-            kFSEventStreamCreateFlagWatchRoot
-        )
-        let callback: FSEventStreamCallback = { (_, clientInfo, numEvents, eventPaths, eventFlags, _) in
-            guard let clientInfo = clientInfo else { return }
-            let watcher = Unmanaged<IndexWatcher>.fromOpaque(clientInfo).takeUnretainedValue()
-            let pathPtr = eventPaths.assumingMemoryBound(to: UnsafeMutablePointer<CChar>.self)
-            var relevant = false
-            for i in 0..<numEvents {
-                let path = String(cString: pathPtr[i])
-                if watcher.isIgnored(path) { continue }
-                relevant = true
-                break
-            }
-            if relevant {
-                watcher.onChange?()
+        generation += 1
+        let gen = generation
+        self.key = key
+        self.onBuildStart = onBuildStart
+        self.onBuildDone = onBuildDone
+        self.onExit = onExit
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: binary)
+        p.arguments = arguments
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        out.fileHandleForReading.readabilityHandler = { [weak self] fh in
+            let data = fh.availableData
+            if data.isEmpty { return }
+            DispatchQueue.main.async { self?.consume(data, generation: gen) }
+        }
+        p.terminationHandler = { [weak self, weak p] _ in
+            DispatchQueue.main.async {
+                guard let self = self, let p = p, self.process === p else { return }
+                self.generation += 1
+                self.outPipe?.fileHandleForReading.readabilityHandler = nil
+                self.isRunning = false
+                self.process = nil
+                self.outPipe = nil
+                self.key = ""
+                self.buffer.removeAll()
+                self.onBuildStart = nil
+                self.onBuildDone = nil
+                let cb = self.onExit
+                self.onExit = nil
+                cb?()
             }
         }
-        guard let created = FSEventStreamCreate(
-            kCFAllocatorDefault,
-            callback,
-            &context,
-            existing as CFArray,
-            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            2.0,
-            flags
-        ) else { return }
-        stream = created
-        FSEventStreamSetDispatchQueue(created, queue)
-        if !FSEventStreamStart(created) {
-            stop()
-            return
+        do {
+            try p.run()
+            process = p
+            outPipe = out
+            isRunning = true
+        } catch {
+            isRunning = false
+            process = nil
+            outPipe = nil
+            self.onExit = nil
+            self.onBuildStart = nil
+            self.onBuildDone = nil
         }
-        isRunning = true
+    }
+
+    private func consume(_ data: Data, generation gen: Int) {
+        guard gen == generation else { return }
+        buffer.append(data)
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let lineData = Data(buffer[buffer.startIndex..<nl])
+            buffer.removeSubrange(buffer.startIndex...nl)
+            guard let line = String(data: lineData, encoding: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let event = obj["event"] as? String else { continue }
+            if event == "build-start" {
+                onBuildStart?()
+            } else if event == "build-done" {
+                let ok = (obj["ok"] as? Bool) ?? false
+                let err = (obj["error"] as? String) ?? ""
+                onBuildDone?(ok, err)
+            } else if event == "error" {
+                let msg = (obj["message"] as? String) ?? "watch error"
+                FileHandle.standardError.write(Data("clingx: 索引监听失败：\(msg)\n".utf8))
+            }
+        }
     }
 
     func stop() {
-        if let s = stream {
-            FSEventStreamStop(s)
-            FSEventStreamInvalidate(s)
-            FSEventStreamRelease(s)
+        generation += 1
+        outPipe?.fileHandleForReading.readabilityHandler = nil
+        if let p = process {
+            p.terminationHandler = nil
+            if p.isRunning { p.terminate() }
         }
-        stream = nil
+        process = nil
+        outPipe = nil
         isRunning = false
-    }
-
-    private func isIgnored(_ rawPath: String) -> Bool {
-        let path = canonicalWatchPath(rawPath)
-        for prefix in ignoredPrefixes where !prefix.isEmpty && prefix != "/" {
-            let p = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
-            if path == p || path.hasPrefix(p + "/") {
-                return true
-            }
-        }
-        return false
+        key = ""
+        buffer.removeAll()
+        onBuildStart = nil
+        onBuildDone = nil
+        onExit = nil
     }
 }
 
@@ -810,6 +930,23 @@ final class SearchPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
+    private func performTextAction(_ selector: Selector) -> Bool {
+        if let responder = firstResponder, responder.tryToPerform(selector, with: nil) {
+            return true
+        }
+        return NSApp.sendAction(selector, to: nil, from: nil)
+    }
+
+    private func performUndo(redo: Bool) -> Bool {
+        guard let manager = firstResponder?.undoManager else { return false }
+        if redo {
+            if manager.canRedo { manager.redo() }
+        } else if manager.canUndo {
+            manager.undo()
+        }
+        return true
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.contains(.command),
            let chars = event.charactersIgnoringModifiers?.lowercased() {
@@ -822,6 +959,25 @@ final class SearchPanel: NSPanel {
                 if selected == 0 {
                     onCopy?()
                     return true
+                }
+            }
+            // LSUIElement 应用没有 Edit 菜单，标准编辑快捷键不会经菜单分发；
+            // 直接转发给 field editor，否则 ⌘V 等按键无响应。
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods.contains(.command), !mods.contains(.option), !mods.contains(.control) {
+                switch chars {
+                case "v":
+                    if performTextAction(#selector(NSText.paste(_:))) { return true }
+                case "x":
+                    if performTextAction(#selector(NSText.cut(_:))) { return true }
+                case "c":
+                    if performTextAction(#selector(NSText.copy(_:))) { return true }
+                case "a":
+                    if performTextAction(#selector(NSText.selectAll(_:))) { return true }
+                case "z":
+                    if performUndo(redo: mods.contains(.shift)) { return true }
+                default:
+                    break
                 }
             }
         }
@@ -1201,6 +1357,8 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
     var debounceWork: DispatchWorkItem?
     var currentProcess: Process?
     var buildProcess: Process?
+    var watcherBuildInProgress = false
+    var isBuilding: Bool { buildProcess != nil || watcherBuildInProgress }
     let engineClient = ClingxEngineClient()
     var stats: IndexStats?
     var statsRefreshInFlight = false
@@ -1534,7 +1692,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         let hasBinary = resolveClingxBinary() != nil
         if !hasBinary {
             resultsContainer.emptyView.configure(kind: .error)
-        } else if buildProcess != nil {
+        } else if isBuilding {
             resultsContainer.emptyView.configure(kind: .build)
         } else {
             resultsContainer.emptyView.configure(kind: .hint, showBuildAction: missing)
@@ -1573,7 +1731,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
     }
 
     func updateHUD() {
-        let busy = buildProcess != nil || searchInFlight || pagingInFlight
+        let busy = isBuilding || searchInFlight || pagingInFlight
         if busy {
             if spinner.isHidden { spinner.startAnimation(nil) }
             spinner.isHidden = false
@@ -1651,7 +1809,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
     }
 
     func refreshStatsAsync() {
-        if statsRefreshInFlight || buildProcess != nil { return }
+        if statsRefreshInFlight || isBuilding { return }
         guard resolveClingxBinary() != nil else {
             stats = nil
             applyStatsToUI()
@@ -1714,15 +1872,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
     /// 内容查询（`[词]` / `content:`）可能跑 mdfind/rg 数百毫秒，路由到一次性 CLI，
     /// 避免阻塞持久引擎的串行队列；其余查询走引擎（毫秒级、去重表缓存）。
     func needsOneShotCLI(_ query: String) -> Bool {
-        if query.lowercased().contains("content:") { return true }
-        var prev: Character = " "
-        for ch in query {
-            if ch == "[", prev.isWhitespace || prev == "|" || prev == "<" || prev == ">" || prev == "!" {
-                return true
-            }
-            prev = ch
-        }
-        return false
+        isContentSearchQuery(query)
     }
 
     /// 空查询时显示最近修改的文件：第一屏就有可操作的真实结果，新手不需要先理解空界面。
@@ -2063,6 +2213,37 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         }
     }
 
+    func externalBuildStarted() {
+        watcherBuildInProgress = true
+        hudError = false
+        statsToken += 1
+        statsRefreshInFlight = false
+        updateHUD()
+    }
+
+    func externalBuildAborted() {
+        if watcherBuildInProgress {
+            watcherBuildInProgress = false
+            updateHUD()
+        }
+    }
+
+    func externalBuildFinished(ok: Bool, error: String) {
+        watcherBuildInProgress = false
+        refreshStatsSync(syncWatcher: true)
+        if ok {
+            reloadAfterBuild()
+            flashFeedback(symbol: "checkmark.circle.fill", tint: .systemGreen)
+        } else {
+            hudError = true
+            updateHUD()
+            flashFeedback(symbol: "exclamationmark.triangle.fill", tint: .systemOrange)
+            if !error.isEmpty {
+                FileHandle.standardError.write(Data("clingx: 自动刷新索引失败：\(error)\n".utf8))
+            }
+        }
+    }
+
     func startBuild(quickFirst: Bool = false, useSavedRoots: Bool = true) {
         guard buildProcess == nil else { return }
         guard let binary = resolveClingxBinary() else {
@@ -2304,9 +2485,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var hotKeyRefs: [EventHotKeyRef] = []
     var eventHandlerRef: EventHandlerRef?
     let searchWC = SearchWindowController()
-    let watcher = IndexWatcher()
-    var refreshDebounce: DispatchWorkItem?
-    var suppressAutoRefreshUntil = Date.distantPast
+    let watcher = RustIndexWatcher()
 
     private var isAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension.lowercased() == "app"
@@ -2321,71 +2500,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func syncIndexWatcher() {
-        guard autoRefreshEnabled, let st = searchWC.stats, st.exists else {
+        guard autoRefreshEnabled, let st = searchWC.stats, st.exists,
+              let binary = resolveClingxBinary() else {
             stopIndexWatcher()
             return
         }
-        let fm = FileManager.default
-        var paths = st.roots.filter { fm.fileExists(atPath: $0) }.map(canonicalWatchPath)
-        if paths.isEmpty { paths = [canonicalWatchPath(NSHomeDirectory())] }
-        var seen = Set<String>()
-        paths = paths.filter { seen.insert($0).inserted }
-        var ignored: [String] = []
-        if !st.db.isEmpty {
-            let dir = (st.db as NSString).deletingLastPathComponent
-            if !dir.isEmpty { ignored.append(canonicalWatchPath(dir)) }
+        let roots = st.roots
+        guard !roots.isEmpty else {
+            stopIndexWatcher()
+            return
         }
-        // 临时目录和扫描时跳过的目录不会改变索引；FSEvents 报告规范路径，
-        // 因此统一解析符号链接后再比较。若用户显式把索引根设在其中，则保留监听。
-        let skipLike = [NSTemporaryDirectory(), "/private/var/folders", "/private/tmp",
-                        "/System/Volumes", "/Volumes", "/dev"]
-        for raw in skipLike {
-            let ig = canonicalWatchPath(raw)
-            if ig.isEmpty || ig == "/" { continue }
-            if paths.contains(where: { $0 == ig || $0.hasPrefix(ig + "/") }) { continue }
-            ignored.append(ig)
-        }
-        var seenIgnored = Set<String>()
-        ignored = ignored.filter { seenIgnored.insert($0).inserted }
-        if watcher.matches(paths: paths, ignored: ignored) { return }
-        watcher.start(paths: paths, ignored: ignored) { [weak self] in
-            DispatchQueue.main.async { self?.scheduleAutoRefresh() }
-        }
+        let db = st.db
+        let key = db + "\u{1e}" + roots.joined(separator: "\u{1e}")
+        if watcher.matches(key: key) { return }
+        var args = ["watch", "--db", db, "--debounce", "5"]
+        for root in roots { args += ["--root", root] }
+        watcher.start(binary: binary, arguments: args, key: key,
+                      onBuildStart: { [weak self] in
+                          self?.searchWC.externalBuildStarted()
+                      },
+                      onBuildDone: { [weak self] ok, err in
+                          self?.searchWC.externalBuildFinished(ok: ok, error: err)
+                      },
+                      onExit: { [weak self] in
+                          FileHandle.standardError.write(Data("clingx: 索引监听进程已退出\n".utf8))
+                          self?.searchWC.externalBuildAborted()
+                      })
     }
 
     func stopIndexWatcher() {
-        refreshDebounce?.cancel()
-        refreshDebounce = nil
         watcher.stop()
-    }
-
-    func scheduleAutoRefresh() {
-        guard autoRefreshEnabled else { return }
-        refreshDebounce?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.autoRefreshNow() }
-        refreshDebounce = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
-    }
-
-    func autoRefreshNow() {
-        guard autoRefreshEnabled else { return }
-        if Date() < suppressAutoRefreshUntil { return }
-        if searchWC.buildProcess != nil {
-            scheduleAutoRefresh()
-            return
-        }
-        guard let st = searchWC.stats, st.exists else { return }
-        searchWC.startBuild()
+        searchWC.externalBuildAborted()
     }
 
     func willStartIndexBuild() {
-        refreshDebounce?.cancel()
-        refreshDebounce = nil
         watcher.stop()
+        searchWC.externalBuildAborted()
     }
 
     func didFinishIndexBuild() {
-        suppressAutoRefreshUntil = Date().addingTimeInterval(3)
         syncIndexWatcher()
     }
 
@@ -2438,7 +2591,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard isAppBundle else { return }
             if UserDefaults.standard.bool(forKey: "clingx.onboardingSeen") { return }
         }
-        guard searchWC.panel.isVisible else { return }
+        guard searchWC.panel.isVisible else {
+            // 面板尚未显示时不启用自动构建、也不标记已看过引导；等下一次启动或面板显示再引导。
+            return
+        }
         let hotkey = primaryInputHotkeyLabel()
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -2449,22 +2605,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         • ↑ / ↓ 选择结果，回车打开
         • ⌘R 在访达中显示，⌘C 复制路径
         • \(hotkey) 随时呼出，Esc 收起
+        • 首次启动会请求访问桌面、文稿、下载文件夹；全盘搜索需在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中允许 clingx
         • 菜单栏的放大镜图标可重建索引、开启自动刷新和登录时启动
         """
         alert.addButton(withTitle: "开始使用")
+        alert.addButton(withTitle: "打开系统设置")
         let finish: () -> Void = { [weak self] in
             if !force {
                 UserDefaults.standard.set(true, forKey: "clingx.onboardingSeen")
             }
             self?.searchWC.panel.makeFirstResponder(self?.searchWC.searchField)
+            self?.enableAutoBuildAfterOnboarding()
         }
-        alert.beginSheetModal(for: searchWC.panel) { _ in finish() }
+        alert.beginSheetModal(for: searchWC.panel) { [weak self] response in
+            finish()
+            if response == .alertSecondButtonReturn {
+                self?.openFullDiskAccessSettings()
+            }
+        }
+    }
+
+    func enableAutoBuildAfterOnboarding() {
+        guard isAppBundle else { return }
+        if !searchWC.autoBuildIfMissing {
+            searchWC.autoBuildIfMissing = true
+            searchWC.refreshStatsAsync()
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         appDelegate = self
         NSApp.setActivationPolicy(.accessory)
-        if isAppBundle {
+        let argsAtLaunch = CommandLine.arguments
+        let forceOnboardingAtLaunch = !argsAtLaunch.contains("--no-onboarding")
+            && (argsAtLaunch.contains("--onboarding")
+                || ProcessInfo.processInfo.environment["CLINGX_ONBOARDING"] == "1")
+        let onboardingWillShow = isAppBundle
+            && !argsAtLaunch.contains("--no-onboarding")
+            && (forceOnboardingAtLaunch
+                || !UserDefaults.standard.bool(forKey: "clingx.onboardingSeen"))
+        if isAppBundle && !onboardingWillShow {
             searchWC.autoBuildIfMissing = true
         }
         ensureDefaultConfig()
@@ -2618,6 +2798,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoItem.target = self
         autoItem.tag = 903
         menu.addItem(autoItem)
+        let fdaItem = NSMenuItem(title: "完全磁盘访问权限…", action: #selector(openFullDiskAccessItem(_:)), keyEquivalent: "")
+        fdaItem.target = self
+        menu.addItem(fdaItem)
         menu.addItem(.separator())
         let infoItem = NSMenuItem(title: "索引：…", action: nil, keyEquivalent: "")
         infoItem.isEnabled = false
@@ -2626,6 +2809,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIndexMenuItem()
         updateLoginItemMenuItem()
         updateAutoRefreshMenuItem()
+        let updateItem = NSMenuItem(title: "检查更新…", action: #selector(checkUpdatesClicked(_:)), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: "退出 clingx 热键", action: #selector(quitClicked(_:)), keyEquivalent: "q")
         quitItem.target = self
@@ -2722,6 +2908,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc func openFullDiskAccessItem(_ sender: Any?) {
+        openFullDiskAccessSettings()
+    }
+
+    func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFilesAccess") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func checkUpdatesClicked(_ sender: Any?) {
+        checkForUpdates()
+    }
+
+    func showInfoAlert(title: String, text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+
+    func checkForUpdates() {
+        guard let url = URL(string: "https://api.github.com/repos/Yxuan18/clingx/releases/latest") else { return }
+        var req = URLRequest(url: url)
+        req.setValue("clingx", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 10
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag = obj["tag_name"] as? String else {
+                    self.showInfoAlert(title: "检查更新失败", text: "无法获取最新版本信息，请检查网络后重试。")
+                    return
+                }
+                let remote = (tag.hasPrefix("v") || tag.hasPrefix("V")) ? String(tag.dropFirst()) : tag
+                let current = appVersionString()
+                if isNewerVersion(remote, than: current) {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.messageText = "发现新版本 v\(remote)"
+                    alert.informativeText = "当前版本 v\(current)。打开下载页获取新版 DMG，把 clingx 拖入 Applications 即可。"
+                    alert.addButton(withTitle: "下载")
+                    alert.addButton(withTitle: "稍后")
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        let html = (obj["html_url"] as? String).flatMap(URL.init(string:))
+                            ?? URL(string: "https://github.com/Yxuan18/clingx/releases/latest")!
+                        NSWorkspace.shared.open(html)
+                    }
+                } else {
+                    self.showInfoAlert(title: "已是最新版本", text: "当前版本 v\(current)。")
+                }
+            }
+        }.resume()
+    }
+
     @objc func quitClicked(_ sender: Any?) {
         NSApp.terminate(nil)
     }
@@ -2763,12 +3007,16 @@ if cliArgs.contains("--help") || cliArgs.contains("-h") {
     面板：输入即搜，↑/↓ 选择，回车打开，⌘R 在访达中显示，⌘C 复制路径，Esc 关闭。
 
     --check-config  只校验配置并打印结果，不启动界面
+    --self-test     运行内置纯函数自检（CI 使用）
     --show          启动后直接打开搜索面板（可用 --query "关键字" 预填）
     """)
     exit(0)
 }
 if cliArgs.contains("--check-config") {
     exit(runCheckConfig())
+}
+if cliArgs.contains("--self-test") {
+    exit(runSelfTests())
 }
 
 let app = NSApplication.shared

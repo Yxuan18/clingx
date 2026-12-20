@@ -7,14 +7,17 @@ use crate::json;
 use crate::search::{search, search_all, search_window, SearchError};
 use crate::server;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = match option_env!("CLINGX_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 extern "C" {
     fn isatty(fd: i32) -> i32;
 }
 
 fn usage() -> &'static str {
-    "用法：clingx <search|index|serve|engine|version> [选项]\n运行 clingx --help 查看完整帮助。"
+    "用法：clingx <search|index|serve|engine|watch|version> [选项]\n运行 clingx --help 查看完整帮助。"
 }
 
 fn print_help() {
@@ -28,7 +31,10 @@ fn print_help() {
   clingx index stats [--db PATH] [--json]
   clingx serve [--host HOST] [--port PORT] [--token TOKEN] [--no-token] [--db PATH] [--deep]
                [--content-root DIR] [--max-size SIZE] [--rg-arg ARG]
+               默认只监听 127.0.0.1；--host 0.0.0.0 才暴露到局域网（明文 HTTP，需可信网络）
   clingx engine [--db PATH]          内部持久搜索进程（helper 使用；stdin/stdout 逐行 JSON）
+  clingx watch [--db PATH] [--root DIR …] [--debounce SECS] [--min-interval SECS]
+               内部索引监听进程：FSEvents 防抖后自动重建索引，stdout 逐行报告 JSON 事件
   clingx version
 
 查询语法：模糊子序列（report）、\"字面短语\"、'字面、!排除、.pdf、ext:a;b、in:downloads、
@@ -187,9 +193,6 @@ fn cmd_search(args: &[String]) -> i32 {
     if !rg_args.is_empty() {
         std::env::set_var("CLINGX_RG_ARGS", rg_args.join("\u{1e}"));
     }
-    if deep && !crate::content::rg_available() {
-        eprintln!("提示：未找到 ripgrep（rg），--deep 内容搜索不会返回结果。可运行 brew install ripgrep 安装。");
-    }
     let found = if all_results {
         search_all(&text, offset, db.as_deref(), deep)
     } else if offset > 0 {
@@ -346,7 +349,7 @@ fn cmd_engine(args: &[String]) -> i32 {
 }
 
 fn cmd_serve(args: &[String]) -> i32 {
-    let mut host = "0.0.0.0".to_string();
+    let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8765;
     let mut token: Option<String> = None;
     let mut no_token = false;
@@ -471,6 +474,92 @@ fn cmd_serve(args: &[String]) -> i32 {
     server::serve(&host, port, db, token, no_token, deep)
 }
 
+fn cmd_watch(args: &[String]) -> i32 {
+    let mut db: Option<String> = None;
+    let mut roots: Vec<String> = Vec::new();
+    let mut debounce: f64 = 5.0;
+    let mut min_interval: f64 = 30.0;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "--db" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx watch: --db 需要一个路径");
+                    return 2;
+                }
+                db = Some(args[i].clone());
+            }
+            "--root" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx watch: --root 需要一个目录");
+                    return 2;
+                }
+                roots.push(args[i].clone());
+            }
+            "--debounce" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx watch: --debounce 需要秒数");
+                    return 2;
+                }
+                match args[i].parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => debounce = v,
+                    _ => {
+                        eprintln!("clingx watch: 无效的 --debounce：{}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--min-interval" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("clingx watch: --min-interval 需要秒数");
+                    return 2;
+                }
+                match args[i].parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => min_interval = v,
+                    _ => {
+                        eprintln!("clingx watch: 无效的 --min-interval：{}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--db=") {
+                    db = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--root=") {
+                    roots.push(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--debounce=") {
+                    match v.parse::<f64>() {
+                        Ok(x) if x.is_finite() && x >= 0.0 => debounce = x,
+                        _ => {
+                            eprintln!("clingx watch: 无效的 --debounce：{}", v);
+                            return 2;
+                        }
+                    }
+                } else if let Some(v) = other.strip_prefix("--min-interval=") {
+                    match v.parse::<f64>() {
+                        Ok(x) if x.is_finite() && x >= 0.0 => min_interval = x,
+                        _ => {
+                            eprintln!("clingx watch: 无效的 --min-interval：{}", v);
+                            return 2;
+                        }
+                    }
+                } else {
+                    eprintln!("clingx watch: 未知选项：{}", other);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    let db_path = index::db_path(db.as_deref());
+    crate::watch::run(&db_path, &roots, debounce, min_interval)
+}
+
 pub fn run(args: Vec<String>) -> i32 {
     if args.is_empty() {
         eprintln!("{}", usage());
@@ -495,6 +584,7 @@ pub fn run(args: Vec<String>) -> i32 {
         }
         "serve" => cmd_serve(&args[1..]),
         "engine" => cmd_engine(&args[1..]),
+        "watch" => cmd_watch(&args[1..]),
         other => {
             eprintln!("clingx: 未知命令：{}", other);
             eprintln!("{}", usage());

@@ -9,7 +9,7 @@ DIST="$ROOT/dist"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/clingx-pack.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
-"$ROOT/rust/build.sh"
+CLINGX_VERSION="$VERSION" "$ROOT/rust/build.sh"
 "$ROOT/helper/build.sh"
 
 APP="$STAGE/dmg/clingx.app"

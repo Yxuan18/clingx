@@ -2,10 +2,11 @@
 //! 标准库实现（TcpListener + 线程），与 clingx/server.py 接口一致。
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +16,16 @@ use crate::search::{search, SearchError};
 use crate::zip::{build_zip, MAX_ZIP_ENTRIES};
 
 const DENY: &str =
-    "需要访问令牌：请在链接中附上 ?token=… 或先访问带令牌的首页。\n";
+    "需要访问令牌：请打开带 #token=… 的首页链接，或通过 X-Token 请求头访问 API。\n";
+
+const O_NOFOLLOW: i32 = 0x0100;
+
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+}
 
 pub struct ServerConfig {
     pub db: Option<String>,
@@ -60,7 +70,8 @@ const PAGE: &str = r####"<!doctype html>
 <div id="zip"><button id="zipbtn" type="button" disabled>打包下载选中项</button></div>
 <table id="results"></table>
 <script>
-const TOKEN = __TOKEN_JS__;
+let TOKEN = '';
+let authReady = false;
 const form = document.getElementById('form');
 const q = document.getElementById('q');
 const meta = document.getElementById('meta');
@@ -78,23 +89,42 @@ function fmtSize(n) {
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+async function ensureAuth() {
+  if (authReady) return;
+  const hash = location.hash || '';
+  const m = hash.match(/(?:^#|&)token=([^&]*)/);
+  if (m) {
+    TOKEN = decodeURIComponent(m[1]);
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+  }
+  if (TOKEN) {
+    try {
+      await fetch('/api/auth', { method: 'POST', headers: { 'X-Token': TOKEN } });
+    } catch (e) {}
+  }
+  authReady = true;
+}
+function authHeaders() {
+  return TOKEN ? { 'X-Token': TOKEN } : {};
+}
 function updateZip() {
   const checked = results.querySelectorAll('input[type=checkbox]:checked').length;
   zipbtn.disabled = checked === 0;
   zipbtn.textContent = checked ? '打包下载选中项（' + checked + '）' : '打包下载选中项';
 }
 async function runSearch(term) {
+  await ensureAuth();
   meta.textContent = '搜索中…';
   results.innerHTML = '';
   try {
-    const res = await fetch('/api/search?q=' + encodeURIComponent(term) + '&n=200&token=' + encodeURIComponent(TOKEN));
+    const res = await fetch('/api/search?q=' + encodeURIComponent(term) + '&n=200', { headers: authHeaders() });
     const data = await res.json();
     if (!res.ok) { meta.textContent = '出错：' + (data.error || res.status); return; }
     lastResults = data.results;
     meta.textContent = '找到 ' + data.count + ' 项，用时 ' + data.elapsedMs + ' 毫秒';
     const rows = data.results.map((r, i) => {
       const name = r.is_dir ? '<span class="dir">' + esc(r.name) + '/</span>'
-        : '<a href="/download?path=' + encodeURIComponent(r.path) + '&token=' + encodeURIComponent(TOKEN) + '">' + esc(r.name) + '</a>';
+        : '<a href="/download?path=' + encodeURIComponent(r.path) + '">' + esc(r.name) + '</a>';
       const box = r.is_dir ? '' : '<input type="checkbox" data-i="' + i + '">';
       return '<tr><td>' + box + '</td><td class="name">' + name + '</td><td class="size">' + fmtSize(r.size) + '</td><td class="path">' + esc(r.path) + '</td></tr>';
     });
@@ -109,12 +139,13 @@ form.addEventListener('submit', ev => { ev.preventDefault(); runSearch(q.value.t
 zipbtn.addEventListener('click', async () => {
   const paths = Array.from(results.querySelectorAll('input[type=checkbox]:checked')).map(el => lastResults[Number(el.dataset.i)].path);
   if (!paths.length) return;
+  await ensureAuth();
   zipbtn.disabled = true;
   zipbtn.textContent = '正在打包…';
   try {
     const res = await fetch('/api/zip', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Token': TOKEN },
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
       body: JSON.stringify({ paths })
     });
     if (!res.ok) { const t = await res.text(); alert('打包失败：' + t); return; }
@@ -132,6 +163,7 @@ zipbtn.addEventListener('click', async () => {
     updateZip();
   }
 });
+ensureAuth();
 </script>
 </body>
 </html>
@@ -526,31 +558,162 @@ fn copy_file_to_stream(f: &mut File, stream: &mut TcpStream) -> io::Result<()> {
     stream.flush()
 }
 
-fn handle_download(stream: &mut TcpStream, target: &str) {
+enum TargetError {
+    BadRequest,
+    NotFound,
+    Forbidden,
+}
+
+fn open_server_index(cfg: &ServerConfig) -> Result<crate::index::Index, String> {
+    let path = crate::index::db_path(cfg.db.as_deref());
+    match crate::index::Index::open(&path) {
+        Ok(idx) => Ok(idx),
+        Err(_) => Err(format!(
+            "索引不存在或无法读取：{}。请先运行 clingx index build",
+            path
+        )),
+    }
+}
+
+/// 只允许访问索引里登记过的普通文件；路径先规范化/解析符号链接，
+/// 再与索引条目比对。返回真实路径。
+fn indexed_roots(idx: &crate::index::Index) -> Vec<String> {
+    idx.roots()
+        .split('\n')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn longest_root_for<'a>(roots: &'a [String], path: &str) -> Option<&'a str> {
+    let mut best: Option<&'a str> = None;
+    for r in roots {
+        let matched = if r == "/" {
+            path.starts_with('/')
+        } else {
+            path == r || (path.starts_with(r) && path.as_bytes().get(r.len()) == Some(&b'/'))
+        };
+        if matched && best.map(|b| r.len() > b.len()).unwrap_or(true) {
+            best = Some(r);
+        }
+    }
+    best
+}
+
+/// 索引扫描不会跟随符号链接；如果索引根之下（含根自身和最末路径组件）出现符号
+/// 链接，说明文件/目录在建立索引后被替换，拒绝下载，防止把根外文件带出去。
+fn path_has_symlink_from_root(root: &str, abs: &str) -> bool {
+    let mut cur = PathBuf::from(root);
+    match fs::symlink_metadata(&cur) {
+        Ok(m) if m.file_type().is_symlink() => return true,
+        Err(_) => return true,
+        _ => {}
+    }
+    if let Ok(rel) = Path::new(abs).strip_prefix(root) {
+        for comp in rel.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => return true,
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+fn resolve_indexed_file(
+    idx: &crate::index::Index,
+    target: &str,
+) -> Result<PathBuf, TargetError> {
     if target.is_empty() || target.contains('\0') {
-        send_text(stream, 400, "缺少 path 参数\n");
-        return;
+        return Err(TargetError::BadRequest);
     }
     let expanded = crate::index::expand_user(target);
-    let real = match fs::canonicalize(&expanded) {
+    let abs = crate::query::normalize_path(&expanded);
+    if !abs.starts_with('/') {
+        return Err(TargetError::BadRequest);
+    }
+    let lmeta = match fs::symlink_metadata(&abs) {
+        Ok(m) => m,
+        Err(_) => return Err(TargetError::NotFound),
+    };
+    if lmeta.file_type().is_symlink() {
+        return Err(TargetError::Forbidden);
+    }
+    let roots = indexed_roots(idx);
+    let covering = longest_root_for(&roots, &abs);
+    if let Some(root) = covering {
+        if path_has_symlink_from_root(root, &abs) {
+            return Err(TargetError::Forbidden);
+        }
+    }
+    let real = match fs::canonicalize(&abs) {
         Ok(p) => p,
-        Err(_) => {
-            send_text(stream, 404, "文件不存在\n");
+        Err(_) => return Err(TargetError::NotFound),
+    };
+    let rmeta = match fs::symlink_metadata(&real) {
+        Ok(m) => m,
+        Err(_) => return Err(TargetError::NotFound),
+    };
+    if !rmeta.is_file() {
+        return Err(TargetError::NotFound);
+    }
+    let real_str = real.to_string_lossy().to_string();
+    // 索引路径本身只有在确实位于索引根之下且沿途无符号链接时才可信。
+    if covering.is_some() {
+        if let Some(i) = idx.find_by_path(&abs) {
+            if !idx.is_dir(i) {
+                return Ok(real);
+            }
+        }
+    }
+    if let Some(i) = idx.find_by_path(&real_str) {
+        if !idx.is_dir(i) {
+            return Ok(real);
+        }
+    }
+    Err(TargetError::Forbidden)
+}
+
+fn handle_download(stream: &mut TcpStream, cfg: &ServerConfig, target: &str) {
+    let idx = match open_server_index(cfg) {
+        Ok(idx) => idx,
+        Err(msg) => {
+            send_text(stream, 500, &format!("{}\n", msg));
             return;
         }
     };
-    if !real.is_file() {
-        send_text(stream, 404, "文件不存在\n");
-        return;
-    }
-    let mut f = match File::open(&real) {
+    let real = match resolve_indexed_file(&idx, target) {
+        Ok(p) => p,
+        Err(TargetError::BadRequest) => {
+            send_text(stream, 400, "缺少 path 参数\n");
+            return;
+        }
+        Err(TargetError::NotFound) => {
+            send_text(stream, 404, "文件不存在\n");
+            return;
+        }
+        Err(TargetError::Forbidden) => {
+            send_text(stream, 403, "只能下载索引中的文件\n");
+            return;
+        }
+    };
+    let mut f = match open_nofollow(&real) {
         Ok(f) => f,
         Err(e) => {
             send_text(stream, 403, &format!("无法读取：{}\n", e));
             return;
         }
     };
-    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let fmeta = match f.metadata() {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            send_text(stream, 403, "只能下载索引中的普通文件\n");
+            return;
+        }
+    };
+    let size = fmeta.len();
     let fname = real
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -816,11 +979,12 @@ fn handle_connection(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
         None => return,
     };
     let supplied: Option<String> = req
-        .q("token")
+        .header("x-token")
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
-        .or_else(|| req.header("x-token").map(|s| s.to_string()))
-        .or_else(|| cookie_value(req.header("cookie"), "clingx_token"));
+        .or_else(|| {
+            cookie_value(req.header("cookie"), "clingx_token").filter(|s| !s.is_empty())
+        });
     let authorized = cfg.no_token
         || match &supplied {
             Some(t) => constant_time_eq(t, &cfg.token),
@@ -836,27 +1000,43 @@ fn handle_connection(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
             send_json(&mut stream, 200, &body);
         }
         ("GET", "/") => {
-            if !authorized {
-                send_text(&mut stream, 403, DENY);
-                return;
-            }
+            // 静态页面本身不含令牌或数据；令牌通过 URL fragment 交给页面脚本，
+            // 再由 POST /api/auth 换成 HttpOnly cookie（fragment 不会发送到服务器）。
             let mut extra: Vec<(String, String)> = vec![(
                 "Cache-Control".to_string(),
                 "no-store".to_string(),
             )];
+            if authorized && !cfg.no_token {
+                extra.push((
+                    "Set-Cookie".to_string(),
+                    format!("clingx_token={}; Path=/; HttpOnly; SameSite=Lax", cfg.token),
+                ));
+            }
+            send_bytes(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                PAGE.as_bytes(),
+                &extra,
+            );
+        }
+        ("POST", "/api/auth") => {
+            if !authorized {
+                send_text(&mut stream, 403, DENY);
+                return;
+            }
+            let mut extra: Vec<(String, String)> = Vec::new();
             if !cfg.no_token {
                 extra.push((
                     "Set-Cookie".to_string(),
                     format!("clingx_token={}; Path=/; HttpOnly; SameSite=Lax", cfg.token),
                 ));
             }
-            let token_js = json::quote(if cfg.no_token { "" } else { &cfg.token });
-            let page = PAGE.replace("__TOKEN_JS__", &token_js);
             send_bytes(
                 &mut stream,
                 200,
-                "text/html; charset=utf-8",
-                page.as_bytes(),
+                "application/json; charset=utf-8",
+                b"{\"ok\": true}",
                 &extra,
             );
         }
@@ -897,7 +1077,7 @@ fn handle_connection(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
                 return;
             }
             let target = req.q("path").unwrap_or("").to_string();
-            handle_download(&mut stream, &target);
+            handle_download(&mut stream, &cfg, &target);
         }
         ("POST", "/api/zip") => {
             if !authorized {
@@ -923,7 +1103,32 @@ fn handle_connection(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
                 );
                 return;
             }
-            match build_zip(&paths) {
+            let idx = match open_server_index(&cfg) {
+                Ok(idx) => idx,
+                Err(msg) => {
+                    send_json(&mut stream, 500, &error_json(&msg));
+                    return;
+                }
+            };
+            let mut resolved: Vec<String> = Vec::with_capacity(paths.len());
+            for p in &paths {
+                match resolve_indexed_file(&idx, p) {
+                    Ok(real) => resolved.push(real.to_string_lossy().to_string()),
+                    Err(TargetError::BadRequest) => {
+                        send_text(&mut stream, 400, "路径无效\n");
+                        return;
+                    }
+                    Err(TargetError::NotFound) => {
+                        send_text(&mut stream, 404, "文件不存在\n");
+                        return;
+                    }
+                    Err(TargetError::Forbidden) => {
+                        send_text(&mut stream, 403, "只能打包索引中的文件\n");
+                        return;
+                    }
+                }
+            }
+            match build_zip(&resolved) {
                 Ok((tmp, size)) => {
                     let mut f = match File::open(&tmp) {
                         Ok(f) => f,
@@ -992,7 +1197,7 @@ pub fn serve(
     let suffix = if no_token {
         String::new()
     } else {
-        format!("?token={}", cfg.token)
+        format!("#token={}", cfg.token)
     };
     println!("clingx 文件服务器已启动，监听 {}:{}", host, actual_port);
     if host == "0.0.0.0" || host == "::" {
@@ -1000,11 +1205,12 @@ pub fn serve(
         for ip in list_addresses() {
             println!("  网络：http://{}:{}/{}", ip, actual_port, suffix);
         }
+        println!("  警告：正在监听所有网络接口，流量为明文 HTTP；仅在可信局域网使用。");
     } else {
         println!("  地址：http://{}:{}/{}", host, actual_port, suffix);
     }
     if no_token {
-        println!("  警告：已用 --no-token 关闭访问令牌，同一网络内任何人都能访问。");
+        println!("  警告：已用 --no-token 关闭访问令牌，任何能访问该端口的人都能读取索引中的文件。");
     }
     let _ = io::stdout().flush();
     for stream in listener.incoming() {

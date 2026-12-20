@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -287,10 +288,17 @@ pub fn build_zip(paths: &[String]) -> Result<(PathBuf, u64), String> {
             if pos + 30 > u32::MAX as u64 {
                 continue;
             }
-            let mut src = match File::open(&real) {
+            let mut src = match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x0100) // O_NOFOLLOW：拒绝在解析后被替换成符号链接
+                .open(&real)
+            {
                 Ok(s) => s,
                 Err(_) => continue,
             };
+            if !src.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                continue;
+            }
             let mtime = meta
                 .modified()
                 .ok()

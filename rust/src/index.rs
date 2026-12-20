@@ -822,8 +822,26 @@ pub fn build(
 
     let files = entries.iter().filter(|e| !e.is_dir).count() as u64;
     let dirs = entries.iter().filter(|e| e.is_dir).count() as u64;
-    let count = entries.len();
+    write_index_file(&target, &tmp_path, &root_list, &entries, started)?;
+    let duration_s = started.elapsed().as_secs_f64();
+    Ok(BuildInfo {
+        db: db.to_string(),
+        files,
+        dirs,
+        duration_s,
+    })
+}
 
+fn write_index_file(
+    target: &Path,
+    tmp_path: &Path,
+    root_list: &[String],
+    entries: &[Entry],
+    started: Instant,
+) -> io::Result<()> {
+    let files = entries.iter().filter(|e| !e.is_dir).count() as u64;
+    let dirs = entries.iter().filter(|e| e.is_dir).count() as u64;
+    let count = entries.len();
     let write_result = (|| -> io::Result<()> {
         let f = File::create(&tmp_path)?;
         let mut w = BufWriter::with_capacity(1 << 20, f);
@@ -834,7 +852,7 @@ pub fn build(
         let names_off = pos;
         let mut offs: Vec<u32> = Vec::with_capacity(count + 1);
         let mut blob: Vec<u8> = Vec::new();
-        for e in &entries {
+        for e in entries {
             if blob.len() > u32::MAX as usize {
                 return Err(invalid("名称段超出 4GB 上限"));
             }
@@ -856,7 +874,7 @@ pub fn build(
         let paths_off = pos;
         let mut offs: Vec<u32> = Vec::with_capacity(count + 1);
         let mut blob: Vec<u8> = Vec::new();
-        for e in &entries {
+        for e in entries {
             if blob.len() > u32::MAX as usize {
                 return Err(invalid("路径段超出 4GB 上限"));
             }
@@ -885,7 +903,7 @@ pub fn build(
         pos = pad8(&mut w, pos)?;
         let size_off = pos;
         let mut buf: Vec<u8> = Vec::with_capacity(count * 8);
-        for e in &entries {
+        for e in entries {
             buf.extend_from_slice(&e.size.to_le_bytes());
         }
         w.write_all(&buf)?;
@@ -896,7 +914,7 @@ pub fn build(
         pos = pad8(&mut w, pos)?;
         let mtime_off = pos;
         let mut buf: Vec<u8> = Vec::with_capacity(count * 8);
-        for e in &entries {
+        for e in entries {
             buf.extend_from_slice(&e.mtime.to_bits().to_le_bytes());
         }
         w.write_all(&buf)?;
@@ -907,7 +925,7 @@ pub fn build(
         pos = pad8(&mut w, pos)?;
         let atime_off = pos;
         let mut buf: Vec<u8> = Vec::with_capacity(count * 8);
-        for e in &entries {
+        for e in entries {
             buf.extend_from_slice(&e.atime.to_bits().to_le_bytes());
         }
         w.write_all(&buf)?;
@@ -918,7 +936,7 @@ pub fn build(
         pos = pad8(&mut w, pos)?;
         let btime_off = pos;
         let mut buf: Vec<u8> = Vec::with_capacity(count * 8);
-        for e in &entries {
+        for e in entries {
             buf.extend_from_slice(&e.btime.to_bits().to_le_bytes());
         }
         w.write_all(&buf)?;
@@ -966,19 +984,530 @@ pub fn build(
         f.sync_all()?;
         Ok(())
     })();
-
     if let Err(e) = write_result {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_path);
         return Err(e);
     }
-    fs::rename(&tmp_path, &target)?;
+    fs::rename(tmp_path, target)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 增量更新：根据 FSEvents 报告的少量变更路径，只重扫受影响的目录/子树，
+// 与旧索引合并后原子写回。任何不确定或不安全的情况返回 NeedFull，由调用方
+// 回退到完整重建。
+
+pub enum UpdateOutcome {
+    Updated(BuildInfo),
+    NeedFull,
+}
+
+const MAX_INCREMENTAL_PATHS: usize = 4096;
+
+fn parent_dir(path: &str) -> Option<&str> {
+    if path == "/" {
+        return None;
+    }
+    match path.rfind('/') {
+        Some(0) => Some("/"),
+        Some(i) => Some(&path[..i]),
+        None => None,
+    }
+}
+
+fn system_time_secs(r: io::Result<SystemTime>) -> f64 {
+    r.ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn meta_entry(path: &str, meta: &fs::Metadata) -> Option<Entry> {
+    let name = Path::new(path).file_name()?.to_string_lossy().to_string();
+    let is_dir = meta.is_dir();
+    Some(Entry {
+        path: path.to_string(),
+        name_lower: name.to_lowercase(),
+        is_dir,
+        size: if is_dir { 0 } else { meta.len() },
+        mtime: system_time_secs(meta.modified()),
+        atime: system_time_secs(meta.accessed()),
+        btime: system_time_secs(meta.created()),
+    })
+}
+
+fn entry_from_index(idx: &Index, i: usize) -> Entry {
+    Entry {
+        path: idx.path(i).to_string(),
+        name_lower: idx.name_lower(i).to_string(),
+        is_dir: idx.is_dir(i),
+        size: idx.size(i),
+        mtime: idx.mtime(i),
+        atime: idx.atime(i).unwrap_or(0.0),
+        btime: idx.btime(i).unwrap_or(0.0),
+    }
+}
+
+fn root_for_path<'a>(path: &str, roots: &'a [(String, u64)]) -> Option<&'a (String, u64)> {
+    let mut best: Option<&(String, u64)> = None;
+    for r in roots {
+        let matched = if r.0 == "/" {
+            path.starts_with('/')
+        } else {
+            path == r.0
+                || (path.starts_with(&r.0) && path.as_bytes().get(r.0.len()) == Some(&b'/'))
+        };
+        if matched && best.map(|b| r.0.len() > b.0.len()).unwrap_or(true) {
+            best = Some(r);
+        }
+    }
+    best
+}
+
+fn is_root_path(path: &str, roots: &[(String, u64)]) -> bool {
+    roots.iter().any(|r| r.0 == path)
+}
+
+fn is_real_dir_on_root(dir: &str, root_dev: u64) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(m) => m.is_dir() && m.dev() == root_dev,
+        Err(_) => false,
+    }
+}
+
+fn scan_subtree(
+    dir: &str,
+    root_dev: u64,
+    skip: &HashSet<String>,
+    old: &Index,
+) -> Option<Vec<Entry>> {
+    let mut out: Vec<Entry> = Vec::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    queue.push_back(PathBuf::from(dir));
+    while let Some(d) = queue.pop_front() {
+        let ds = d.to_string_lossy().to_string();
+        if !is_real_dir_on_root(&ds, root_dev) {
+            return None;
+        }
+        let mut children: Vec<PathBuf> = Vec::new();
+        scan_one_dir(&d, root_dev, skip, Some(old), &mut out, &mut children);
+        for c in children {
+            let cs = c.to_string_lossy().to_string();
+            if !is_real_dir_on_root(&cs, root_dev) {
+                return None;
+            }
+            queue.push_back(c);
+        }
+    }
+    Some(out)
+}
+
+fn path_under_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    path == prefix
+        || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+/// 尝试按变更路径做增量更新。失败/不确定时返回 `NeedFull`。
+pub fn update_paths(
+    db: &str,
+    roots: &[String],
+    changed: &[String],
+) -> io::Result<UpdateOutcome> {
+    if changed.is_empty() || changed.len() > MAX_INCREMENTAL_PATHS {
+        return Ok(UpdateOutcome::NeedFull);
+    }
+    let target = PathBuf::from(db);
+    let old_idx = match Index::open(db) {
+        Ok(idx) => idx,
+        Err(_) => return Ok(UpdateOutcome::NeedFull),
+    };
+    if !old_idx.has_times() {
+        // v1 索引没有 atime/btime；增量写回会把这些时间清零，直接全量重建升级到 v2。
+        return Ok(UpdateOutcome::NeedFull);
+    }
+    let old_roots: Vec<String> = old_idx
+        .roots()
+        .split('\n')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    let root_list: Vec<String> = if roots.is_empty() {
+        old_roots.clone()
+    } else {
+        // 不经 discover_roots 过滤存在性：未挂载/暂时消失的根仍保留在 roots 头里，
+        // 这样 watcher 在其他根上的增量更新不会因为根集合变化而误回退。
+        let mut v: Vec<String> = Vec::new();
+        for item in roots {
+            let abs = to_abs(item);
+            if !v.contains(&abs) {
+                v.push(abs);
+            }
+        }
+        v
+    };
+    {
+        let mut a = root_list.clone();
+        let mut b = old_roots.clone();
+        a.sort();
+        b.sort();
+        if a != b || root_list.is_empty() {
+            return Ok(UpdateOutcome::NeedFull);
+        }
+    }
+    let root_devs: Vec<(String, u64)> = root_list
+        .iter()
+        .filter_map(|r| fs::metadata(r).ok().map(|m| (r.clone(), m.dev())))
+        .collect();
+    if root_devs.is_empty() {
+        return Ok(UpdateOutcome::NeedFull);
+    }
+    let started = Instant::now();
+    let tmp_path = tmp_path_for(&target);
+    let tmp_str = tmp_path.to_string_lossy().to_string();
+    let mut skip: HashSet<String> = HashSet::new();
+    skip.insert(db.to_string());
+    skip.insert(tmp_str);
+
+    let mut onelevel: Vec<String> = Vec::new();
+    let mut subtrees: Vec<String> = Vec::new();
+    let mut remove_subtrees: Vec<String> = Vec::new();
+    let mut exact_remove: HashSet<String> = HashSet::new();
+    let mut new_entries: Vec<Entry> = Vec::new();
+
+    // 先统一规范化并取得元数据，便于识别「新建目录」——如果一个批次同时包含
+    // 新目录和它的子项（例如把整个文件夹拖进索引根），子项会被目录子树扫描覆盖，
+    // 不能再因为父目录不在旧索引里而误触发全量回退。
+    let mut changes: Vec<(String, io::Result<fs::Metadata>)> = Vec::new();
+    for raw in changed {
+        let p = crate::query::normalize_path(raw);
+        if p.is_empty() || !p.starts_with('/') {
+            return Ok(UpdateOutcome::NeedFull);
+        }
+        // 索引数据库本身或扫描跳过的目录不参与索引；直接忽略。
+        if p == db || p == target.to_string_lossy() {
+            continue;
+        }
+        if SKIP_DIRS.contains(&p.as_str()) {
+            continue;
+        }
+        if root_for_path(&p, &root_devs).is_none() {
+            return Ok(UpdateOutcome::NeedFull);
+        }
+        if is_root_path(&p, &root_devs) {
+            // 根目录本身的事件（或根变更）走完整重建最安全。
+            return Ok(UpdateOutcome::NeedFull);
+        }
+        changes.push((p.clone(), fs::symlink_metadata(&p)));
+    }
+    let mut new_dir_roots: Vec<String> = Vec::new();
+    for (p, meta) in &changes {
+        if let Ok(m) = meta {
+            if m.is_dir() {
+                let old_is_dir = old_idx.find_by_path(p).map(|i| old_idx.is_dir(i));
+                if old_is_dir != Some(true) {
+                    new_dir_roots.push(p.clone());
+                }
+            }
+        }
+    }
+
+    for (p, meta) in changes {
+        // 位于新建目录之下的子项已经被该目录的子树扫描覆盖。
+        if new_dir_roots
+            .iter()
+            .any(|root| root != &p && path_under_prefix(&p, root))
+        {
+            continue;
+        }
+        let old_i = old_idx.find_by_path(&p);
+        let old_is_dir = old_i.map(|i| old_idx.is_dir(i));
+        let p_root_dev = match root_for_path(&p, &root_devs) {
+            Some((_, d)) => *d,
+            None => return Ok(UpdateOutcome::NeedFull),
+        };
+        // 父目录必须在旧索引里且当前仍是同一根下的真实目录（或者本身就是根），否则
+        // 可能是新建目录链只收到了子项事件、父路径被文件/符号链接替换等；这种情况
+        // 回退完整重建，避免索引里缺少中间目录、把旧文件条目误升级成目录，或穿过
+        // 符号链接把根外文件写进索引。
+        if let Some(par) = parent_dir(&p) {
+            if !is_root_path(par, &root_devs) {
+                let parent_ok = old_idx
+                    .find_by_path(par)
+                    .map(|i| old_idx.is_dir(i))
+                    .unwrap_or(false);
+                if !parent_ok {
+                    return Ok(UpdateOutcome::NeedFull);
+                }
+                // 当前仍存在的路径必须位于真实目录（不是被替换的符号链接）下；
+                // 已删除的路径（例如整目录删除带来的子项事件）由祖先循环统一清理。
+                if meta.is_ok() && !is_real_dir_on_root(par, p_root_dev) {
+                    return Ok(UpdateOutcome::NeedFull);
+                }
+            }
+        }
+        if let Ok(m) = &meta {
+            if m.dev() != p_root_dev {
+                // 挂载卷等跨设备条目不应进入这个根的索引，回退完整构建重新判断。
+                return Ok(UpdateOutcome::NeedFull);
+            }
+        }
+
+        match meta {
+            Ok(m) if m.is_dir() => {
+                if old_is_dir == Some(true) {
+                    let old_btime = old_i
+                        .and_then(|i| old_idx.btime(i))
+                        .unwrap_or(0.0);
+                    let new_btime = system_time_secs(m.created());
+                    if old_btime > 0.0
+                        && new_btime > 0.0
+                        && (old_btime - new_btime).abs() > 1e-6
+                    {
+                        // 同名目录被整体替换（inode/创建时间变了）：只扫一层会留下旧
+                        // 子目录里的幽灵条目，按整棵新子树重扫。
+                        subtrees.push(p.clone());
+                    } else {
+                        // 已有目录：只重扫直接子项，并刷新目录自身及祖先元数据。
+                        onelevel.push(p.clone());
+                        exact_remove.insert(p.clone());
+                    }
+                    if let Some(e) = meta_entry(&p, &m) {
+                        new_entries.push(e);
+                    }
+                } else {
+                    // 新建目录（或文件变成目录）：重扫整棵子树。
+                    subtrees.push(p.clone());
+                    if let Some(e) = meta_entry(&p, &m) {
+                        new_entries.push(e);
+                    }
+                }
+            }
+            Ok(m) if m.is_file() => {
+                if old_is_dir == Some(true) {
+                    // 目录位置变成了文件：移除旧子树，加入新文件。
+                    remove_subtrees.push(p.clone());
+                } else {
+                    exact_remove.insert(p.clone());
+                }
+                if let Some(e) = meta_entry(&p, &m) {
+                    new_entries.push(e);
+                }
+            }
+            Ok(_) => {
+                // 符号链接、套接字等不进入索引；如果旧条目是目录，整棵子树移除。
+                if old_is_dir == Some(true) {
+                    remove_subtrees.push(p.clone());
+                } else {
+                    exact_remove.insert(p.clone());
+                }
+            }
+            Err(e) => {
+                if old_i.is_some() {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        if old_is_dir == Some(true) {
+                            // 目录被删除：移除旧子树即可，无需全量重建。
+                            remove_subtrees.push(p.clone());
+                        } else {
+                            exact_remove.insert(p.clone());
+                        }
+                    } else {
+                        // 权限不足等无法判断当前状态：保守回退。
+                        return Ok(UpdateOutcome::NeedFull);
+                    }
+                } else if e.kind() == io::ErrorKind::NotFound {
+                    // 从未被索引的路径（临时文件、忽略项等），忽略。
+                    continue;
+                } else {
+                    return Ok(UpdateOutcome::NeedFull);
+                }
+            }
+        }
+
+        // 更新祖先目录的元数据条目（目录 mtime 等会随子项变化）。
+        let mut cur = parent_dir(&p).map(|s| s.to_string());
+        while let Some(a) = cur {
+            if a == "/" || is_root_path(&a, &root_devs) {
+                break;
+            }
+            if root_for_path(&a, &root_devs).is_none() {
+                break;
+            }
+            if let Some(ai) = old_idx.find_by_path(&a) {
+                match fs::symlink_metadata(&a) {
+                    Ok(am) if am.is_dir() => {
+                        exact_remove.insert(a.clone());
+                        if let Some(e) = meta_entry(&a, &am) {
+                            new_entries.push(e);
+                        }
+                    }
+                    Ok(_) => {
+                        // 祖先位置变成了文件/符号链接但只收到子项事件：保守回退，
+                        // 避免漏扫它下面的新条目或穿过符号链接。
+                        return Ok(UpdateOutcome::NeedFull);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        // 祖先目录被删除：移除对应旧子树；继续向上刷新/清理。
+                        if old_idx.is_dir(ai) {
+                            remove_subtrees.push(a.clone());
+                        } else {
+                            exact_remove.insert(a.clone());
+                        }
+                    }
+                    Err(_) => return Ok(UpdateOutcome::NeedFull),
+                }
+            }
+            cur = parent_dir(&a).map(|s| s.to_string());
+        }
+    }
+
+    // 去重扫描范围（子树覆盖同路径的单项扫描；父目录子树覆盖其子范围由去重兜底）。
+    onelevel.sort();
+    onelevel.dedup();
+    subtrees.sort();
+    subtrees.dedup();
+
+    // 单层重扫：替换旧索引里该目录的直接子项；同时找出旧索引有、新扫描没有的
+    // 子目录，把它们残留的子树加入移除范围。
+    let mut disappeared_dirs: Vec<String> = Vec::new();
+    let mut extra_subtrees: Vec<String> = Vec::new();
+    for dir in &onelevel {
+        let root_dev = match root_for_path(dir, &root_devs) {
+            Some((_, d)) => *d,
+            None => return Ok(UpdateOutcome::NeedFull),
+        };
+        if !is_real_dir_on_root(dir, root_dev) {
+            return Ok(UpdateOutcome::NeedFull);
+        }
+        let mut scanned: Vec<Entry> = Vec::new();
+        let mut children: Vec<PathBuf> = Vec::new();
+        scan_one_dir(
+            Path::new(dir),
+            root_dev,
+            &skip,
+            Some(&old_idx),
+            &mut scanned,
+            &mut children,
+        );
+        let mut new_dirs: HashSet<String> = HashSet::new();
+        for e in &scanned {
+            if e.is_dir && parent_dir(&e.path) == Some(dir.as_str()) {
+                new_dirs.insert(e.path.clone());
+                let was_dir = old_idx
+                    .find_by_path(&e.path)
+                    .map(|i| old_idx.is_dir(i))
+                    .unwrap_or(false);
+                if !was_dir && !is_root_path(&e.path, &root_devs) {
+                    extra_subtrees.push(e.path.clone());
+                }
+            }
+        }
+        let prefix = format!("{}/", dir);
+        let mut i = old_idx.lower_bound_path(&prefix);
+        while i < old_idx.count() {
+            let op = old_idx.path(i);
+            if !op.starts_with(&prefix) {
+                break;
+            }
+            let rest = &op[prefix.len()..];
+            if !rest.contains('/') && old_idx.is_dir(i) && !new_dirs.contains(op) {
+                disappeared_dirs.push(op.to_string());
+            }
+            i += 1;
+        }
+        new_entries.extend(scanned);
+    }
+    remove_subtrees.extend(disappeared_dirs);
+    remove_subtrees.sort();
+    remove_subtrees.dedup();
+    subtrees.extend(extra_subtrees);
+    subtrees.sort();
+    subtrees.dedup();
+
+    // 新目录/替换目录的子树扫描。
+    for dir in &subtrees {
+        // 如果这个子树已经被另一个更大的子树覆盖，跳过重复扫描。
+        if subtrees
+            .iter()
+            .any(|other| other != dir && path_under_prefix(dir, other))
+        {
+            continue;
+        }
+        if is_root_path(dir, &root_devs) {
+            return Ok(UpdateOutcome::NeedFull);
+        }
+        let root_dev = match root_for_path(dir, &root_devs) {
+            Some((_, d)) => *d,
+            None => return Ok(UpdateOutcome::NeedFull),
+        };
+        if !is_real_dir_on_root(dir, root_dev) {
+            return Ok(UpdateOutcome::NeedFull);
+        }
+        let scanned = match scan_subtree(dir, root_dev, &skip, &old_idx) {
+            Some(v) => v,
+            None => return Ok(UpdateOutcome::NeedFull),
+        };
+        new_entries.extend(scanned);
+    }
+
+    // 过滤旧条目。注意 disappeared_dirs 也要在 kept 过滤时移除。
+    let onelevel_set: HashSet<&str> = onelevel.iter().map(|s| s.as_str()).collect();
+    let mut kept: Vec<Entry> = Vec::with_capacity(old_idx.count());
+    for i in 0..old_idx.count() {
+        let path = old_idx.path(i);
+        if exact_remove.contains(path) {
+            continue;
+        }
+        if let Some(par) = parent_dir(path) {
+            if onelevel_set.contains(par) {
+                continue;
+            }
+        }
+        if subtrees.iter().any(|pre| path_under_prefix(path, pre)) {
+            continue;
+        }
+        if remove_subtrees.iter().any(|pre| path_under_prefix(path, pre)) {
+            continue;
+        }
+        kept.push(entry_from_index(&old_idx, i));
+    }
+    drop(old_idx);
+
+    // 新条目排序后与旧条目线性归并（同路径以新条目为准）。
+    new_entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    new_entries.dedup_by(|a, b| a.path == b.path);
+    let mut merged: Vec<Entry> = Vec::with_capacity(kept.len() + new_entries.len());
+    let mut kept_iter = kept.into_iter().peekable();
+    let mut new_iter = new_entries.into_iter().peekable();
+    loop {
+        let ord = match (kept_iter.peek(), new_iter.peek()) {
+            (None, None) => break,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(a), Some(b)) => a.path.as_bytes().cmp(b.path.as_bytes()),
+        };
+        match ord {
+            std::cmp::Ordering::Less => merged.push(kept_iter.next().unwrap()),
+            std::cmp::Ordering::Greater => merged.push(new_iter.next().unwrap()),
+            std::cmp::Ordering::Equal => {
+                merged.push(new_iter.next().unwrap());
+                let _ = kept_iter.next();
+            }
+        }
+    }
+
+    let files = merged.iter().filter(|e| !e.is_dir).count() as u64;
+    let dirs = merged.iter().filter(|e| e.is_dir).count() as u64;
+    write_index_file(&target, &tmp_path, &root_list, &merged, started)?;
     let duration_s = started.elapsed().as_secs_f64();
-    Ok(BuildInfo {
+    Ok(UpdateOutcome::Updated(BuildInfo {
         db: db.to_string(),
         files,
         dirs,
         duration_s,
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,6 +1598,9 @@ impl Index {
         }
         let files = read_u64(h, 24);
         let dirs = read_u64(h, 32);
+        if files.checked_add(dirs) != Some(count as u64) {
+            return Err(invalid("索引损坏：计数与条目不符"));
+        }
         let built_at = read_u64(h, 40);
         let duration_ms = read_u64(h, 48);
         let names_off = read_u64(h, 56) as usize;
@@ -1103,6 +1635,21 @@ impl Index {
         if !checked_end(names_bytes_start, name_bytes_len) {
             return Err(invalid("索引损坏：名称文本越界"));
         }
+        {
+            let offs = std::slice::from_raw_parts(base.add(names_off) as *const u32, count + 1);
+            let mut prev = 0u32;
+            for k in 0..=count {
+                let v = offs[k];
+                if v < prev || v as usize > name_bytes_len {
+                    return Err(invalid("索引损坏：名称偏移表"));
+                }
+                prev = v;
+            }
+            let bytes = std::slice::from_raw_parts(base.add(names_bytes_start), name_bytes_len);
+            if std::str::from_utf8(bytes).is_err() {
+                return Err(invalid("索引损坏：名称文本不是有效 UTF-8"));
+            }
+        }
 
         // paths 段
         if paths_off % 4 != 0 || !checked_end(paths_off, paths_len) || paths_len < offs_aligned {
@@ -1117,6 +1664,21 @@ impl Index {
                 as usize;
         if !checked_end(paths_bytes_start, path_bytes_len) {
             return Err(invalid("索引损坏：路径文本越界"));
+        }
+        {
+            let offs = std::slice::from_raw_parts(base.add(paths_off) as *const u32, count + 1);
+            let mut prev = 0u32;
+            for k in 0..=count {
+                let v = offs[k];
+                if v < prev || v as usize > path_bytes_len {
+                    return Err(invalid("索引损坏：路径偏移表"));
+                }
+                prev = v;
+            }
+            let bytes = std::slice::from_raw_parts(base.add(paths_bytes_start), path_bytes_len);
+            if std::str::from_utf8(bytes).is_err() {
+                return Err(invalid("索引损坏：路径文本不是有效 UTF-8"));
+            }
         }
 
         if !checked_end(is_dir_off, count) {
@@ -1400,14 +1962,37 @@ pub fn stats(db: &str) -> Stats {
         };
     }
     let version = u32::from_le_bytes(h[8..12].try_into().unwrap_or([0; 4]));
+    if &h[0..8] != MAGIC || (version != 1 && version != VERSION) {
+        return Stats {
+            exists: false,
+            db: db.to_string(),
+            files: 0,
+            dirs: 0,
+            size_bytes: 0,
+            built_at: 0,
+            duration_ms: 0,
+            roots: String::new(),
+        };
+    }
     if version >= 2 {
         let _ = f.read_exact(&mut h[V1_HEADER_SIZE..]);
     }
-    let roots_off = read_u64(&h, 112) as u64;
-    let roots_len = read_u64(&h, 120) as usize;
-    let mut roots_bytes = vec![0u8; roots_len];
-    let roots = if f.seek(SeekFrom::Start(roots_off)).is_ok() && f.read_exact(&mut roots_bytes).is_ok() {
-        String::from_utf8_lossy(&roots_bytes).to_string()
+    let roots_off = read_u64(&h, 112);
+    let roots_len = read_u64(&h, 120);
+    let roots = if roots_len <= 16 * 1024 * 1024
+        && roots_off
+            .checked_add(roots_len)
+            .map(|end| end <= meta.len())
+            .unwrap_or(false)
+    {
+        let mut roots_bytes = vec![0u8; roots_len as usize];
+        if f.seek(SeekFrom::Start(roots_off)).is_ok()
+            && f.read_exact(&mut roots_bytes).is_ok()
+        {
+            String::from_utf8_lossy(&roots_bytes).to_string()
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
@@ -1486,5 +2071,405 @@ mod tests {
         let link = entries.iter().find(|e| e.name == "link").expect("link");
         assert!(link.is_symlink);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_index_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("clingx-idx-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hello.txt"), b"abc").unwrap();
+        let db = dir.join("idx.bin");
+        let db_str = db.to_string_lossy().to_string();
+        let root = dir.to_string_lossy().to_string();
+        let mut noop = |_: u64| {};
+        build(&db_str, &[root], &mut noop).unwrap();
+        let bytes = fs::read(&db).unwrap();
+
+        let short = dir.join("short.bin");
+        fs::write(&short, &bytes[..bytes.len() - 5]).unwrap();
+        assert!(Index::open(&short.to_string_lossy()).is_err());
+
+        let mut bad = bytes.clone();
+        let names_off = u64::from_le_bytes(bad[56..64].try_into().unwrap()) as usize;
+        bad[names_off..names_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let bad_path = dir.join("bad.bin");
+        fs::write(&bad_path, &bad).unwrap();
+        assert!(Index::open(&bad_path.to_string_lossy()).is_err());
+
+        let idx = Index::open(&db_str).unwrap();
+        assert!(idx.find_by_path(&format!("{}/hello.txt", dir.to_string_lossy())).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn snap(db: &str) -> Vec<(String, bool, u64)> {
+        let idx = Index::open(db).unwrap();
+        let mut v = Vec::new();
+        for i in 0..idx.count() {
+            v.push((idx.path(i).to_string(), idx.is_dir(i), idx.size(i)));
+        }
+        v.sort();
+        v
+    }
+
+    fn setup_inc(name: &str) -> (PathBuf, String, String) {
+        let base = std::env::temp_dir().join(format!("clingx-inc-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        fs::write(root.join("sub").join("b.txt"), b"bb").unwrap();
+        let root_real = fs::canonicalize(&root).unwrap();
+        let root_str = root_real.to_string_lossy().to_string();
+        let db = base.join("idx.bin").to_string_lossy().to_string();
+        let mut noop = |_: u64| {};
+        build(&db, &[root_str.clone()], &mut noop).unwrap();
+        (root_real, root_str, db)
+    }
+
+    fn full_snap(root: &str, db: &str, tag: &str) -> Vec<(String, bool, u64)> {
+        let full_db = format!("{}.full-{}", db, tag);
+        let mut noop = |_: u64| {};
+        build(&full_db, &[root.to_string()], &mut noop).unwrap();
+        snap(&full_db)
+    }
+
+    #[test]
+    fn incremental_matches_full_after_file_changes() {
+        let (root, root_str, db) = setup_inc("files");
+        fs::write(root.join("a.txt"), b"hello world").unwrap();
+        fs::write(root.join("c.txt"), b"new").unwrap();
+        fs::remove_file(root.join("sub").join("b.txt")).unwrap();
+        let changed = vec![
+            root.join("a.txt").to_string_lossy().to_string(),
+            root.join("c.txt").to_string_lossy().to_string(),
+            root.join("sub").join("b.txt").to_string_lossy().to_string(),
+        ];
+        let out = update_paths(&db, &[root_str.clone()], &changed).unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)), "应走增量更新");
+        let got = snap(&db);
+        let want = full_snap(&root_str, &db, "files");
+        assert_eq!(got, want);
+        let idx = Index::open(&db).unwrap();
+        let a = idx.find_by_path(&root.join("a.txt").to_string_lossy()).unwrap();
+        assert_eq!(idx.size(a), 11);
+        assert!(idx.find_by_path(&root.join("sub").join("b.txt").to_string_lossy()).is_none());
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn incremental_scans_new_directory_subtree() {
+        let (root, root_str, db) = setup_inc("newdir");
+        let newdir = root.join("newdir");
+        fs::create_dir_all(newdir.join("nested")).unwrap();
+        fs::write(newdir.join("top.txt"), b"t").unwrap();
+        fs::write(newdir.join("nested").join("deep.txt"), b"dd").unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[newdir.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "newdir"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn incremental_handles_directory_removal_via_parent_scan() {
+        let (root, root_str, db) = setup_inc("vanish");
+        fs::create_dir_all(root.join("victim").join("inner")).unwrap();
+        fs::write(root.join("victim").join("inner").join("x.txt"), b"x").unwrap();
+        let mut noop = |_: u64| {};
+        build(&db, &[root_str.clone()], &mut noop).unwrap();
+        fs::remove_dir_all(root.join("victim")).unwrap();
+        // 只收到父目录事件：单层重扫应发现消失的子目录并清掉整棵子树。
+        let out = update_paths(&db, &[root_str.clone()], &[root_str.clone()]).unwrap();
+        assert!(matches!(out, UpdateOutcome::NeedFull), "根路径事件回退全量");
+        // 用父目录（根以下）触发单层重扫：构造 root/parent/victim。
+        fs::create_dir_all(root.join("parent").join("victim").join("inner")).unwrap();
+        fs::write(root.join("parent").join("victim").join("inner").join("x.txt"), b"x").unwrap();
+        build(&db, &[root_str.clone()], &mut noop).unwrap();
+        fs::remove_dir_all(root.join("parent").join("victim")).unwrap();
+        let parent = root.join("parent").to_string_lossy().to_string();
+        let out = update_paths(&db, &[root_str.clone()], &[parent]).unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "vanish"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn incremental_falls_back_when_unsafe() {
+        let (root, root_str, db) = setup_inc("fallback");
+        // 新目录链只收到深层子项事件，父目录不在旧索引：回退全量。
+        fs::create_dir_all(root.join("fresh").join("mid")).unwrap();
+        fs::write(root.join("fresh").join("mid").join("f.txt"), b"f").unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[root.join("fresh").join("mid").join("f.txt").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::NeedFull));
+        // 根路径本身：回退全量。
+        let out = update_paths(&db, &[root_str.clone()], &[root_str.clone()]).unwrap();
+        assert!(matches!(out, UpdateOutcome::NeedFull));
+        // 超出上限：回退全量。
+        let many: Vec<String> = (0..(MAX_INCREMENTAL_PATHS + 1))
+            .map(|i| format!("{}/x{}", root_str, i))
+            .collect();
+        let out = update_paths(&db, &[root_str.clone()], &many).unwrap();
+        assert!(matches!(out, UpdateOutcome::NeedFull));
+        // 根集合不一致：回退全量。
+        let out = update_paths(&db, &["/".to_string()], &[root.join("a.txt").to_string_lossy().to_string()]).unwrap();
+        assert!(matches!(out, UpdateOutcome::NeedFull));
+        // 旧索引不存在：回退全量。
+        let out = update_paths(
+            &format!("{}.missing", db),
+            &[root_str.clone()],
+            &[root.join("a.txt").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::NeedFull));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn incremental_handles_deleted_dir_and_rename() {
+        let (root, root_str, db) = setup_inc("delrename");
+        let mut noop = |_: u64| {};
+        // 目录直接删除。
+        fs::create_dir_all(root.join("folder").join("inner")).unwrap();
+        fs::write(root.join("folder").join("inner").join("x.txt"), b"x").unwrap();
+        build(&db, &[root_str.clone()], &mut noop).unwrap();
+        fs::remove_dir_all(root.join("folder")).unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[root.join("folder").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "del"));
+
+        // 整目录删除时 FSEvents 同时给出目录和子项事件：仍应增量清理整棵旧子树。
+        fs::create_dir_all(root.join("tree").join("deep")).unwrap();
+        fs::write(root.join("tree").join("deep").join("leaf.txt"), b"leaf").unwrap();
+        build(&db, &[root_str.clone()], &mut noop).unwrap();
+        fs::remove_dir_all(root.join("tree")).unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[
+                root.join("tree").join("deep").join("leaf.txt").to_string_lossy().to_string(),
+                root.join("tree").join("deep").to_string_lossy().to_string(),
+                root.join("tree").to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "tree-del"));
+
+        // 只收到已删除目录里的深层子项事件，也要通过祖先循环清掉幽灵条目。
+        fs::create_dir_all(root.join("tree2").join("deep")).unwrap();
+        fs::write(root.join("tree2").join("deep").join("leaf.txt"), b"leaf").unwrap();
+        build(&db, &[root_str.clone()], &mut noop).unwrap();
+        fs::remove_dir_all(root.join("tree2")).unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[root.join("tree2").join("deep").join("leaf.txt").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "tree-child"));
+
+        // 目录重命名：旧路径事件 + 新路径事件同批到达。
+        fs::create_dir_all(root.join("src").join("nested")).unwrap();
+        fs::write(root.join("src").join("nested").join("y.txt"), b"yy").unwrap();
+        build(&db, &[root_str.clone()], &mut noop).unwrap();
+        fs::rename(root.join("src"), root.join("dst")).unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[
+                root.join("src").to_string_lossy().to_string(),
+                root.join("dst").to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "rename"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn incremental_accepts_new_dir_batch_in_any_order() {
+        let (root, root_str, db) = setup_inc("order");
+        let newdir = root.join("newdir2");
+        fs::create_dir_all(newdir.join("sub")).unwrap();
+        let child = newdir.join("sub").join("f.txt");
+        fs::write(&child, b"f").unwrap();
+        // 子项事件排在目录事件前面，仍应走增量而不是因为父目录不在旧索引回退。
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[
+                child.to_string_lossy().to_string(),
+                newdir.to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "order"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn incremental_rejects_symlink_replacement() {
+        let (root, root_str, db) = setup_inc("symlink");
+        let target = root.join("other");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("secret.txt"), b"secret").unwrap();
+        build(&db, &[root_str.clone()], &mut |_| {}).unwrap();
+        fs::remove_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("sub")).unwrap();
+        // 目录被符号链接替换：只移除旧子树，不跟随链接。
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[root.join("sub").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "symlink"));
+        // 穿过符号链接的子路径事件必须回退完整重建，不能把根外文件写进索引。
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[root
+                .join("sub")
+                .join("secret.txt")
+                .to_string_lossy()
+                .to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::NeedFull));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn incremental_rescans_replaced_directory_wholesale() {
+        let (root, root_str, db) = setup_inc("swap");
+        let swapped = root.join("p");
+        fs::create_dir_all(swapped.join("d")).unwrap();
+        fs::write(swapped.join("d").join("old.txt"), b"old").unwrap();
+        build(&db, &[root_str.clone()], &mut |_| {}).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::remove_dir_all(&swapped).unwrap();
+        fs::create_dir_all(swapped.join("d")).unwrap();
+        fs::write(swapped.join("d").join("new.txt"), b"new").unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[swapped.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "swap"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn incremental_falls_back_on_ancestor_or_parent_type_change() {
+        let (root, root_str, db) = setup_inc("parent");
+        fs::create_dir_all(root.join("p")).unwrap();
+        fs::write(root.join("p").join("x.txt"), b"x").unwrap();
+        build(&db, &[root_str.clone()], &mut |_| {}).unwrap();
+        // 父目录消失但只收到子项事件：通过祖先循环移除幽灵父目录，仍走增量。
+        fs::remove_dir_all(root.join("p")).unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[root.join("p").join("x.txt").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "ghost-parent"));
+        // 旧文件位置变成带子项的目录，但只收到深层子项事件：不能只升级父条目而漏扫子项。
+        fs::write(root.join("solo"), b"s").unwrap();
+        build(&db, &[root_str.clone()], &mut |_| {}).unwrap();
+        fs::remove_file(root.join("solo")).unwrap();
+        fs::create_dir_all(root.join("solo")).unwrap();
+        fs::write(root.join("solo").join("child.txt"), b"c").unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[root
+                .join("solo")
+                .join("child.txt")
+                .to_string_lossy()
+                .to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::NeedFull));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn incremental_preserves_entries_for_missing_root() {
+        let base = std::env::temp_dir().join(format!("clingx-inc-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let r1 = base.join("r1");
+        let r2 = base.join("r2");
+        fs::create_dir_all(&r1).unwrap();
+        fs::create_dir_all(&r2).unwrap();
+        fs::write(r1.join("a.txt"), b"a").unwrap();
+        fs::write(r2.join("keep.txt"), b"keep").unwrap();
+        let r1s = fs::canonicalize(&r1).unwrap().to_string_lossy().to_string();
+        let r2s = fs::canonicalize(&r2).unwrap().to_string_lossy().to_string();
+        let db = base.join("idx.bin").to_string_lossy().to_string();
+        build(&db, &[r1s.clone(), r2s.clone()], &mut |_| {}).unwrap();
+        // 模拟外置卷/第二个根未挂载：路径消失，但仍作为 roots 传入。
+        fs::rename(&r2, base.join("r2-unmounted")).unwrap();
+        fs::write(r1.join("a.txt"), b"changed").unwrap();
+        let a_path = format!("{}/a.txt", r1s);
+        let out = update_paths(&db, &[r1s.clone(), r2s.clone()], &[a_path.clone()]).unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        let idx = Index::open(&db).unwrap();
+        assert!(idx.find_by_path(&format!("{}/keep.txt", r2s)).is_some());
+        assert!(idx.roots().contains(&r2s));
+        let a = idx.find_by_path(&a_path).unwrap();
+        assert_eq!(idx.size(a), 7);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incremental_handles_type_replacement() {
+        let (root, root_str, db) = setup_inc("replace");
+        // 文件 → 目录（带子树）。
+        fs::remove_file(root.join("a.txt")).unwrap();
+        fs::create_dir_all(root.join("a.txt").join("child")).unwrap();
+        fs::write(root.join("a.txt").join("child").join("inside.txt"), b"zz").unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[root.join("a.txt").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "replace-dir"));
+        // 目录 → 文件。
+        fs::remove_dir_all(root.join("a.txt")).unwrap();
+        fs::write(root.join("a.txt"), b"file-again").unwrap();
+        let out = update_paths(
+            &db,
+            &[root_str.clone()],
+            &[root.join("a.txt").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated(_)));
+        assert_eq!(snap(&db), full_snap(&root_str, &db, "replace-file"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 }

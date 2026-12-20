@@ -605,24 +605,34 @@ class ServerTests(FixtureBase):
         self.assertTrue(json.loads(body)["ok"])
 
     def test_token_required(self):
-        status, _, _ = self.get("/")
-        self.assertEqual(status, 403)
-        status, _, _ = self.get("/api/search?q=clg")
-        self.assertEqual(status, 403)
-        status, body, _ = self.get("/api/search?q=clg&token=wrong")
-        self.assertEqual(status, 403)
-        status, body, headers = self.get("/?token=secret")
+        status, body, headers = self.get("/")
         self.assertEqual(status, 200)
         self.assertIn(b"clingx", body)
+        self.assertNotIn(b"secret", body)
+        self.assertNotIn("Set-Cookie", headers)
+        status, _, _ = self.get("/api/search?q=clg")
+        self.assertEqual(status, 403)
+        status, _, _ = self.get("/api/search?q=clg&token=wrong")
+        self.assertEqual(status, 403)
+        status, body, headers = self.post("/api/auth", b"", {"X-Token": "wrong"})
+        self.assertEqual(status, 403)
+        status, body, headers = self.post("/api/auth", b"", {"X-Token": "secret"})
+        self.assertEqual(status, 200)
         self.assertIn("Set-Cookie", headers)
+        # 旧链接里的 ?token= 不再被接受
+        status, _, headers = self.get("/?token=secret")
+        self.assertEqual(status, 200)
+        self.assertNotIn("Set-Cookie", headers)
+        status, _, _ = self.get("/api/search?q=clg&token=secret")
+        self.assertEqual(status, 403)
 
     def test_search_endpoint(self):
-        status, body, _ = self.get("/api/search?q=clg&token=secret")
+        status, body, _ = self.get("/api/search?q=clg", headers={"X-Token": "secret"})
         self.assertEqual(status, 200)
         data = json.loads(body)
         self.assertEqual(data["count"], 1)
         self.assertEqual([r["name"] for r in data["results"]], ["clg-setup.dmg"])
-        status, body, _ = self.get("/api/search?q=.pdf%20!draft&token=secret")
+        status, body, _ = self.get("/api/search?q=.pdf%20!draft", headers={"X-Token": "secret"})
         data = json.loads(body)
         self.assertEqual([r["name"] for r in data["results"]], ["report_2026.pdf"])
 
@@ -636,15 +646,64 @@ class ServerTests(FixtureBase):
         target = os.path.join(self.docs, "clinging-guide.txt")
         import urllib.parse
 
-        url = "/download?path=" + urllib.parse.quote(target) + "&token=secret"
-        status, body, headers = self.get(url)
+        url = "/download?path=" + urllib.parse.quote(target)
+        status, body, headers = self.get(url, headers={"X-Token": "secret"})
         self.assertEqual(status, 200)
         self.assertEqual(body, b"alpha beta gamma\n")
         self.assertIn("attachment", headers.get("Content-Disposition", ""))
-        status, _, _ = self.get("/download?path=" + urllib.parse.quote(target))
+        status, _, _ = self.get(url)
         self.assertEqual(status, 403)
-        status, _, _ = self.get("/download?path=/nonexistent/xyz&token=secret")
+        status, _, _ = self.get(
+            "/download?path=" + urllib.parse.quote(target), headers={"Cookie": "clingx_token=secret"})
+        self.assertEqual(status, 200)
+        status, _, _ = self.get(
+            "/download?path=" + urllib.parse.quote("/nonexistent/xyz"), headers={"X-Token": "secret"})
         self.assertEqual(status, 404)
+        # 索引之外的文件（哪怕存在且可读）也不能下载
+        status, _, _ = self.get(
+            "/download?path=" + urllib.parse.quote(self.db), headers={"X-Token": "secret"})
+        self.assertEqual(status, 403)
+
+    def test_download_rejects_symlink_replacement(self):
+        import urllib.parse
+
+        target = os.path.join(self.docs, "clinging-guide.txt")
+        with open(target, "rb") as fh:
+            orig = fh.read()
+        try:
+            os.remove(target)
+            os.symlink(self.db, target)
+            url = "/download?path=" + urllib.parse.quote(target)
+            status, _, _ = self.get(url, headers={"X-Token": "secret"})
+            self.assertEqual(status, 403)
+            body = json.dumps({"paths": [target]}).encode()
+            status, _, _ = self.post(
+                "/api/zip", body, {"Content-Type": "application/json", "X-Token": "secret"})
+            self.assertEqual(status, 403)
+        finally:
+            if os.path.lexists(target):
+                os.remove(target)
+            with open(target, "wb") as fh:
+                fh.write(orig)
+
+    def test_download_rejects_symlink_parent_replacement(self):
+        import urllib.parse
+
+        with tempfile.TemporaryDirectory() as secret_dir:
+            with open(os.path.join(secret_dir, "target.txt"), "w", encoding="utf-8") as fh:
+                fh.write("secret\n")
+            live = os.path.join(self.docs, "live")
+            os.makedirs(live)
+            victim = os.path.join(live, "target.txt")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("ok\n")
+            index.build_index(self.db, roots=[self.base])
+            os.remove(victim)
+            os.rmdir(live)
+            os.symlink(secret_dir, live)
+            url = "/download?path=" + urllib.parse.quote(victim)
+            status, _, _ = self.get(url, headers={"X-Token": "secret"})
+            self.assertEqual(status, 403)
 
     def test_zip(self):
         import urllib.parse
@@ -661,11 +720,15 @@ class ServerTests(FixtureBase):
             self.assertTrue(all(i.compress_type == zipfile.ZIP_DEFLATED for i in zf.infolist()))
         status, _, _ = self.post("/api/zip", body, {"Content-Type": "application/json"})
         self.assertEqual(status, 403)
+        outside = json.dumps({"paths": [self.db]}).encode()
+        status, _, _ = self.post("/api/zip", outside, {"X-Token": "secret"})
+        self.assertEqual(status, 403)
 
     def test_zip_name_collision(self):
         other = os.path.join(self.downloads, "clinging-guide.txt")
         with open(other, "w", encoding="utf-8") as fh:
             fh.write("other\n")
+        index.build_index(self.db, roots=[self.base])
         paths = [os.path.join(self.docs, "clinging-guide.txt"), other]
         status, data, _ = self.post("/api/zip", json.dumps({"paths": paths}).encode(),
                                     {"X-Token": "secret"})

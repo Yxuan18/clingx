@@ -39,7 +39,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_index.add_argument("--json", action="store_true", help="stats 输出 JSON")
 
     p_serve = sub.add_parser("serve", help="启动本地文件服务器（网页搜索/下载/打包）")
-    p_serve.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0）")
+    p_serve.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1；局域网访问用 --host 0.0.0.0）")
     p_serve.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
     p_serve.add_argument("--token", help="访问令牌（默认随机生成）")
     p_serve.add_argument("--no-token", action="store_true", help="关闭访问令牌（不安全）")

@@ -257,6 +257,70 @@ class ParitySearchTests(ParityBase):
                             extra_args=extra)
         self.assertEqual([r["name"] for r in a["results"]], ["Cling Notes.md"])
         self.assertEqual([r["name"] for r in b["results"]], ["Cling Notes.md"])
+        # --max-filesize 0 表示 0 字节上限，与 rg 一致
+        extra = ["--rg-arg", "--max-filesize", "--rg-arg", "0"]
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [alpha]", deep=True,
+                            extra_args=extra)
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [alpha]", deep=True,
+                            extra_args=extra)
+        self.assertEqual(a["count"], 0)
+        self.assertEqual(b["count"], 0)
+        # 多个 glob 最后一个匹配的规则生效（与 rg 一致）
+        extra = ["--rg-arg", "--glob", "--rg-arg", "!*.md",
+                 "--rg-arg", "--glob", "--rg-arg", "*.md"]
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        self.assertEqual([r["name"] for r in a["results"]], ["Cling Notes.md"])
+        self.assertEqual([r["name"] for r in b["results"]], ["Cling Notes.md"])
+        # glob 中的单个 * 不跨越 '/'，** 可以跨越
+        extra = ["--rg-arg", "--glob", "--rg-arg", "*/Docs/*.md"]
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        self.assertEqual(a["count"], 0)
+        self.assertEqual(b["count"], 0)
+        extra = ["--rg-arg", "--glob", "--rg-arg", "**/Docs/*.md"]
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        self.assertEqual([r["name"] for r in a["results"]], ["Cling Notes.md"])
+        self.assertEqual([r["name"] for r in b["results"]], ["Cling Notes.md"])
+        # --max-filesize 0 表示 0 字节上限，与 rg 一致
+        extra = ["--rg-arg", "--max-filesize", "--rg-arg", "0"]
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [alpha]", deep=True,
+                            extra_args=extra)
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [alpha]", deep=True,
+                            extra_args=extra)
+        self.assertEqual(a["count"], 0)
+        self.assertEqual(b["count"], 0)
+        # 多个 glob 最后一个匹配的规则生效（与 rg 一致）
+        extra = ["--rg-arg", "--glob", "--rg-arg", "!*.md",
+                 "--rg-arg", "--glob", "--rg-arg", "*.md"]
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        self.assertEqual([r["name"] for r in a["results"]], ["Cling Notes.md"])
+        self.assertEqual([r["name"] for r in b["results"]], ["Cling Notes.md"])
+        # glob 中的单个 * 不跨越 '/'，** 可以跨越
+        extra = ["--rg-arg", "--glob", "--rg-arg", "*/Docs/*.md"]
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        self.assertEqual(a["count"], 0)
+        self.assertEqual(b["count"], 0)
+        extra = ["--rg-arg", "--glob", "--rg-arg", "**/Docs/*.md"]
+        a = self.run_search(PY_BIN, self.py_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        b = self.run_search(RUST_BIN, self.rs_db, f"in:{self.docs} [beta]", deep=True,
+                            extra_args=extra)
+        self.assertEqual([r["name"] for r in a["results"]], ["Cling Notes.md"])
+        self.assertEqual([r["name"] for r in b["results"]], ["Cling Notes.md"])
 
     def test_regex_lookaround_and_backref_parity(self):
         root = os.path.join(self.base, "Rx")
@@ -495,27 +559,37 @@ class RustServerTests(ParityBase):
         self.assertEqual(data["name"], "clingx")
 
     def test_token_required(self):
-        status, _, _ = self.get("/")
-        self.assertEqual(status, 403)
+        status, body, headers = self.get("/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"clingx", body)
+        self.assertNotIn(b"secret", body)
+        self.assertNotIn("Set-Cookie", headers)
         status, _, _ = self.get("/api/search?q=clg")
         self.assertEqual(status, 403)
         status, _, _ = self.get("/api/search?q=clg&token=wrong")
         self.assertEqual(status, 403)
-        status, body, headers = self.get("/?token=secret")
+        status, _, _ = self.post("/api/auth", b"", {"X-Token": "wrong"})
+        self.assertEqual(status, 403)
+        status, _, headers = self.post("/api/auth", b"", {"X-Token": "secret"})
         self.assertEqual(status, 200)
-        self.assertIn(b"clingx", body)
         self.assertIn("Set-Cookie", headers)
+        # 旧链接里的 ?token= 不再被接受
+        status, _, headers = self.get("/?token=secret")
+        self.assertEqual(status, 200)
+        self.assertNotIn("Set-Cookie", headers)
+        status, _, _ = self.get("/api/search?q=clg&token=secret")
+        self.assertEqual(status, 403)
 
     def test_search_endpoint(self):
-        status, body, _ = self.get("/api/search?q=clg&token=secret")
+        status, body, _ = self.get("/api/search?q=clg", headers={"X-Token": "secret"})
         self.assertEqual(status, 200)
         data = json.loads(body)
         self.assertEqual(data["count"], 1)
         self.assertEqual([r["name"] for r in data["results"]], ["clg-setup.dmg"])
-        status, body, _ = self.get("/api/search?q=.pdf%20!draft&token=secret")
+        status, body, _ = self.get("/api/search?q=.pdf%20!draft", headers={"X-Token": "secret"})
         data = json.loads(body)
         self.assertEqual([r["name"] for r in data["results"]], ["report_2026.pdf"])
-        status, body, _ = self.get("/api/search?q=&token=secret")
+        status, body, _ = self.get("/api/search?q=", headers={"X-Token": "secret"})
         self.assertEqual(json.loads(body)["count"], 0)
 
     def test_header_and_cookie_auth(self):
@@ -526,15 +600,63 @@ class RustServerTests(ParityBase):
 
     def test_download(self):
         target = os.path.join(self.docs, "clinging-guide.txt")
-        url = "/download?path=" + urllib.parse.quote(target) + "&token=secret"
-        status, body, headers = self.get(url)
+        url = "/download?path=" + urllib.parse.quote(target)
+        status, body, headers = self.get(url, headers={"X-Token": "secret"})
         self.assertEqual(status, 200)
         self.assertEqual(body, b"alpha beta gamma\n")
         self.assertIn("attachment", headers.get("Content-Disposition", ""))
-        status, _, _ = self.get("/download?path=" + urllib.parse.quote(target))
+        status, _, _ = self.get(url)
         self.assertEqual(status, 403)
-        status, _, _ = self.get("/download?path=/nonexistent/xyz&token=secret")
+        status, _, _ = self.get(
+            "/download?path=" + urllib.parse.quote("/nonexistent/xyz"), headers={"X-Token": "secret"})
         self.assertEqual(status, 404)
+        # 索引之外的文件（哪怕存在且可读）也不能下载
+        status, _, _ = self.get(
+            "/download?path=" + urllib.parse.quote(self.rs_db), headers={"X-Token": "secret"})
+        self.assertEqual(status, 403)
+
+    def test_download_rejects_symlink_replacement(self):
+        import urllib.parse
+
+        target = os.path.join(self.docs, "clinging-guide.txt")
+        with open(target, "rb") as fh:
+            orig = fh.read()
+        try:
+            os.remove(target)
+            os.symlink(self.rs_db, target)
+            url = "/download?path=" + urllib.parse.quote(target)
+            status, _, _ = self.get(url, headers={"X-Token": "secret"})
+            self.assertEqual(status, 403)
+            body = json.dumps({"paths": [target]}).encode()
+            status, _, _ = self.post(
+                "/api/zip", body, {"Content-Type": "application/json", "X-Token": "secret"})
+            self.assertEqual(status, 403)
+        finally:
+            if os.path.lexists(target):
+                os.remove(target)
+            with open(target, "wb") as fh:
+                fh.write(orig)
+
+    def test_download_rejects_symlink_parent_replacement(self):
+        import urllib.parse
+
+        with tempfile.TemporaryDirectory() as secret_dir:
+            with open(os.path.join(secret_dir, "target.txt"), "w", encoding="utf-8") as fh:
+                fh.write("secret\n")
+            live = os.path.join(self.docs, "live")
+            os.makedirs(live)
+            victim = os.path.join(live, "target.txt")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("ok\n")
+            subprocess.run(
+                [RUST_BIN, "index", "build", "--db", self.rs_db, "--root", self.base],
+                capture_output=True, text=True, check=True)
+            os.remove(victim)
+            os.rmdir(live)
+            os.symlink(secret_dir, live)
+            url = "/download?path=" + urllib.parse.quote(victim)
+            status, _, _ = self.get(url, headers={"X-Token": "secret"})
+            self.assertEqual(status, 403)
 
     def test_zip(self):
         chinese = os.path.join(self.docs, "中文 笔记.txt")
@@ -557,6 +679,11 @@ class RustServerTests(ParityBase):
         other = os.path.join(self.downloads, "clinging-guide.txt")
         with open(other, "w", encoding="utf-8") as fh:
             fh.write("other\n")
+        r = subprocess.run(
+            [RUST_BIN, "index", "build", "--db", self.rs_db, "--root", self.base],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
         paths = [os.path.join(self.docs, "clinging-guide.txt"), other]
         status, data, _ = self.post("/api/zip", json.dumps({"paths": paths}).encode(),
                                     {"X-Token": "secret"})
@@ -580,7 +707,8 @@ class RustServerTests(ParityBase):
         try:
             line = proc.stdout.readline()
             port = int(re.search(r":(\d+)", line).group(1))
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/search?q=x&token=t")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/search?q=x", headers={"X-Token": "t"})
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(req, timeout=10)
             body = ctx.exception.read()

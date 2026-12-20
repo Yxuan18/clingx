@@ -6,6 +6,7 @@ mod json;
 mod query;
 mod search;
 mod server;
+mod watch;
 mod zip;
 
 fn main() {

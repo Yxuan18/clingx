@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - name: Build Rust binary
+        run: ./rust/build.sh
+
+      - name: Build Swift helper
+        run: ./helper/build.sh
+
+      - name: Helper self-test
+        run: ./bin/ClingXHelper --self-test
+
+      - name: Install ripgrep (Python deep-search oracle)
+        run: brew install ripgrep
+
+      - name: Python unit and parity tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Packaging smoke test
+        run: ./packaging/build_macos_app.sh
