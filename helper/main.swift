@@ -81,6 +81,51 @@ func configURL() -> URL {
     return URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".config/clingx/filters.json")
 }
 
+func diagnosticLogURL() -> URL {
+    FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/clingx/helper.log")
+}
+
+/// 本地诊断日志：只写本机日志目录（0700/0600），单文件上限 1 MiB 后轮转；
+/// 不包含任何网络外发逻辑。
+enum DiagnosticLog {
+    private static let queue = DispatchQueue(label: "io.github.yxuan18.clingx.diag")
+    private static let maxBytes: UInt64 = 1_048_576
+
+    static func write(_ message: String) {
+        queue.async {
+            let fm = FileManager.default
+            let url = diagnosticLogURL()
+            let dir = url.deletingLastPathComponent()
+            if !fm.fileExists(atPath: dir.path) {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+            }
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? NSNumber,
+               size.uint64Value >= maxBytes {
+                let rotated = dir.appendingPathComponent("helper.log.1")
+                try? fm.removeItem(at: rotated)
+                try? fm.moveItem(at: url, to: rotated)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rotated.path)
+            }
+            if !fm.fileExists(atPath: url.path) {
+                fm.createFile(atPath: url.path, contents: nil,
+                              attributes: [.posixPermissions: 0o600])
+            }
+            let formatter = ISO8601DateFormatter()
+            let line = "\(formatter.string(from: Date())) \(message)\n"
+            if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: Data(line.utf8))
+            }
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+    }
+}
+
 func loadConfig(url: URL) -> LoadResult {
     guard FileManager.default.fileExists(atPath: url.path) else {
         return LoadResult(filters: [], errors: [], exists: false)
@@ -161,14 +206,6 @@ func runSelfTests() -> Int32 {
             print("  ✗ \(name)")
         }
     }
-    check(isNewerVersion("0.5.0", than: "0.4.0"), "newer major-minor")
-    check(isNewerVersion("0.4.10", than: "0.4.9"), "newer numeric patch")
-    check(!isNewerVersion("0.4.0", than: "0.4.0"), "same not newer")
-    check(!isNewerVersion("0.3.9", than: "0.4.0"), "older not newer")
-    check(isNewerVersion("0.5.0-beta", than: "0.4.0"), "prerelease suffix")
-    check(isNewerVersion("V1.2.3", than: "1.2.0"), "uppercase V prefix")
-    check(isNewerVersion("release-1.2.3-beta", than: "1.2.0"), "release- prefix")
-    check(!isNewerVersion("nightly", than: "0.4.0"), "unparseable tag not newer")
     check(isContentSearchQuery("[alpha]"), "bracket content")
     check(isContentSearchQuery("content:foo"), "content: prefix")
     check(isContentSearchQuery("name [x | y]"), "bracket after space")
@@ -179,6 +216,129 @@ func runSelfTests() -> Int32 {
         return 0
     }
     print("self-test: \(failures) failed")
+    return 1
+}
+
+/// 进程内 UI 回归自检：不依赖物理鼠标/键盘注入，用合成 NSEvent 验证搜索框
+/// 标准编辑快捷键（尤其 ⌘V 粘贴）和辅助功能标签；会恢复系统剪贴板内容。
+func runUISelfTests() -> Int32 {
+    var failures = 0
+    var count = 0
+    func check(_ cond: Bool, _ name: String) {
+        count += 1
+        if cond {
+            print("  ✓ \(name)")
+        } else {
+            failures += 1
+            print("  ✗ \(name)")
+        }
+    }
+
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.finishLaunching()
+
+    let panel = SearchPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 100),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+    let field = NSTextField(frame: NSRect(x: 10, y: 30, width: 300, height: 24))
+    field.isEditable = true
+    field.isBordered = false
+    field.drawsBackground = false
+    panel.contentView?.addSubview(field)
+    panel.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    _ = panel.makeFirstResponder(field)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+
+    let pasteboard = NSPasteboard.general
+    let saved: [[NSPasteboard.PasteboardType: Data]] = (pasteboard.pasteboardItems ?? []).map { item in
+        var dict: [NSPasteboard.PasteboardType: Data] = [:]
+        for t in item.types {
+            if let d = item.data(forType: t) { dict[t] = d }
+        }
+        return dict
+    }
+    func restorePasteboard() {
+        pasteboard.clearContents()
+        let items: [NSPasteboardItem] = saved.map { dict in
+            let item = NSPasteboardItem()
+            for (t, d) in dict { item.setData(d, forType: t) }
+            return item
+        }
+        pasteboard.writeObjects(items)
+    }
+    defer {
+        restorePasteboard()
+        panel.orderOut(nil)
+    }
+
+    var copyPathCalls = 0
+    panel.onCopy = { copyPathCalls += 1 }
+    func event(_ ch: String, _ code: UInt16, shift: Bool = false) -> NSEvent? {
+        var flags: NSEvent.ModifierFlags = [.command]
+        if shift { flags.insert(.shift) }
+        return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                                characters: ch, charactersIgnoringModifiers: ch,
+                                isARepeat: false, keyCode: code)
+    }
+
+    if let editor = field.currentEditor() as? NSTextView {
+        // ⌘A
+        field.stringValue = "abc"
+        editor.selectAll(nil)
+        if let ev = event("a", 0) { _ = panel.performKeyEquivalent(with: ev) }
+        let selLen = (field.currentEditor() as? NSTextView)?.selectedRange().length ?? -1
+        check(selLen == 3, "cmd+a selects all")
+
+        // ⌘C 有选区：复制文本，不触发结果路径复制
+        field.stringValue = "copy-me"
+        if let e = field.currentEditor() as? NSTextView {
+            e.setSelectedRange(NSRange(location: 0, length: 7))
+        }
+        copyPathCalls = 0
+        if let ev = event("c", 8) { _ = panel.performKeyEquivalent(with: ev) }
+        check(pasteboard.string(forType: .string) == "copy-me", "cmd+c copies selected text")
+        check(copyPathCalls == 0, "cmd+c with selection does not copy result path")
+
+        // ⌘C 无选区：复制所选结果路径
+        if let e = field.currentEditor() as? NSTextView {
+            e.setSelectedRange(NSRange(location: 0, length: 0))
+        }
+        copyPathCalls = 0
+        if let ev = event("c", 8) { _ = panel.performKeyEquivalent(with: ev) }
+        check(copyPathCalls == 1, "cmd+c without selection copies result path")
+
+        // ⌘V 替换选区
+        field.stringValue = "zzz"
+        if let e = field.currentEditor() as? NSTextView {
+            e.setSelectedRange(NSRange(location: 0, length: 3))
+        }
+        pasteboard.clearContents()
+        _ = pasteboard.setString("pasted", forType: .string)
+        if let ev = event("v", 9) { _ = panel.performKeyEquivalent(with: ev) }
+        check(field.stringValue == "pasted", "cmd+v pastes clipboard into search field")
+
+        // ⌘X 剪切选区
+        if let e = field.currentEditor() as? NSTextView {
+            e.setSelectedRange(NSRange(location: 0, length: 3))
+        }
+        if let ev = event("x", 7) { _ = panel.performKeyEquivalent(with: ev) }
+        check(field.stringValue == "ted", "cmd+x cuts selection")
+    } else {
+        check(false, "field editor ready")
+    }
+
+    let wc = SearchWindowController()
+    check((wc.searchField.accessibilityLabel() ?? "") == "搜索", "search field accessibility label")
+    check((wc.table.accessibilityLabel() ?? "") == "搜索结果", "result table accessibility label")
+    check((wc.clearButton.accessibilityLabel() ?? "") == "清空", "clear button accessibility label")
+
+    if failures == 0 {
+        print("ui-self-test: \(count) passed")
+        return 0
+    }
+    print("ui-self-test: \(failures) failed")
     return 1
 }
 
@@ -258,46 +418,6 @@ func appVersionString() -> String {
     return "0.0.0"
 }
 
-func versionParts(_ raw: String) -> [Int] {
-    let chars = Array(raw)
-    var i = 0
-    while i < chars.count {
-        guard chars[i].isNumber else { i += 1; continue }
-        var parts: [Int] = []
-        var num = ""
-        var j = i
-        while j < chars.count {
-            let ch = chars[j]
-            if ch.isNumber {
-                num.append(ch)
-                j += 1
-            } else if ch == "." {
-                parts.append(Int(num) ?? 0)
-                num = ""
-                j += 1
-            } else {
-                break
-            }
-        }
-        if !num.isEmpty { parts.append(Int(num) ?? 0) }
-        return parts
-    }
-    return []
-}
-
-func isNewerVersion(_ remote: String, than current: String) -> Bool {
-    let r = versionParts(remote)
-    let c = versionParts(current)
-    guard !r.isEmpty else { return false }
-    let n = max(r.count, c.count)
-    for i in 0..<n {
-        let rv = i < r.count ? r[i] : 0
-        let cv = i < c.count ? c[i] : 0
-        if rv != cv { return rv > cv }
-    }
-    return false
-}
-
 struct IndexStats {
     var exists: Bool
     var files: Int
@@ -369,6 +489,7 @@ final class RustIndexWatcher {
             outPipe = out
             isRunning = true
         } catch {
+            DiagnosticLog.write("watcher launch failed: \(error.localizedDescription)")
             isRunning = false
             process = nil
             outPipe = nil
@@ -388,13 +509,17 @@ final class RustIndexWatcher {
                   let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let event = obj["event"] as? String else { continue }
             if event == "build-start" {
+                DiagnosticLog.write("watch build-start")
                 onBuildStart?()
             } else if event == "build-done" {
                 let ok = (obj["ok"] as? Bool) ?? false
                 let err = (obj["error"] as? String) ?? ""
+                let mode = (obj["mode"] as? String) ?? ""
+                DiagnosticLog.write("watch build-done ok=\(ok) mode=\(mode) \(err)")
                 onBuildDone?(ok, err)
             } else if event == "error" {
                 let msg = (obj["message"] as? String) ?? "watch error"
+                DiagnosticLog.write("watch error: \(msg)")
                 FileHandle.standardError.write(Data("clingx: 索引监听失败：\(msg)\n".utf8))
             }
         }
@@ -1187,6 +1312,8 @@ final class ResultCellView: NSTableCellView {
             let time = fmtRelativeTime(mtime)
             metaLabel.stringValue = time.isEmpty ? fmtSize(size) : "\(fmtSize(size)) · \(time)"
         }
+        let kind = isDir ? "文件夹" : "文件"
+        setAccessibilityLabel("\(name)，\(kind)，\(path)")
     }
 }
 
@@ -1241,18 +1368,22 @@ final class EmptyStateView: NSView {
             symbol = "magnifyingglass"
             size = 34
             tint = .secondaryLabelColor
+            symbolView.setAccessibilityLabel("空搜索")
         case .build:
             symbol = "tray.and.arrow.down"
             size = 34
             tint = .secondaryLabelColor
+            symbolView.setAccessibilityLabel("正在建立索引")
         case .noResults:
             symbol = "magnifyingglass"
             size = 34
             tint = .tertiaryLabelColor
+            symbolView.setAccessibilityLabel("没有结果")
         case .error:
             symbol = "exclamationmark.triangle"
             size = 34
             tint = .systemOrange
+            symbolView.setAccessibilityLabel("错误")
         }
         symbolView.image = symbolImage(symbol, pointSize: size, weight: weight)
             ?? symbolImage("magnifyingglass", pointSize: size, weight: weight)
@@ -1294,6 +1425,7 @@ final class ResultsContainerView: NSView {
         table.style = .plain
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.headerView = nil
+        table.setAccessibilityLabel("搜索结果")
         table.focusRingType = .none
         table.usesAutomaticRowHeights = false
 
@@ -1589,8 +1721,9 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(searchField)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.06
+            ctx.duration = reduceMotion ? 0 : 0.06
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1
         }
@@ -1677,8 +1810,9 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         currentProcess = nil
         visibilityToken += 1
         let token = visibilityToken
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.07
+            ctx.duration = reduceMotion ? 0 : 0.07
             self.panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             guard let self = self, self.visibilityToken == token else { return }
@@ -1706,6 +1840,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         resultsContainer.emptyView.configure(kind: .noResults)
         resultsContainer.emptyView.isHidden = false
         resultsContainer.scroll.isHidden = true
+        announce("没有结果")
         updateHUD()
     }
 
@@ -1713,7 +1848,20 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         resultsContainer.emptyView.configure(kind: .error)
         resultsContainer.emptyView.isHidden = false
         resultsContainer.scroll.isHidden = true
+        announce("搜索失败")
         updateHUD()
+    }
+
+    func announce(_ message: String) {
+        guard !message.isEmpty else { return }
+        NSAccessibility.post(
+            element: panel,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
     }
 
     func hideEmptyState() {
@@ -2088,6 +2236,11 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
                     countLabel.stringValue = formatCount(items.count)
                 }
                 countLabel.setAccessibilityLabel("\(formatCount(total)) 项结果")
+                if warnings.isEmpty {
+                    announce("\(formatCount(total)) 项结果")
+                } else {
+                    announce("\(formatCount(total)) 项结果，\(warnings.count) 条警告")
+                }
                 updateHUD()
             } else if !warnings.isEmpty {
                 countLabel.stringValue = ""
@@ -2239,6 +2392,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
             updateHUD()
             flashFeedback(symbol: "exclamationmark.triangle.fill", tint: .systemOrange)
             if !error.isEmpty {
+                DiagnosticLog.write("auto refresh failed: \(error)")
                 FileHandle.standardError.write(Data("clingx: 自动刷新索引失败：\(error)\n".utf8))
             }
         }
@@ -2377,6 +2531,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         if !urls.isEmpty {
             NSWorkspace.shared.activateFileViewerSelecting(urls)
             flashFeedback(symbol: "folder.fill", tint: .controlAccentColor)
+            announce("已在访达中显示")
         }
     }
 
@@ -2387,6 +2542,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         pb.clearContents()
         pb.setString(paths.joined(separator: "\n"), forType: .string)
         flashFeedback(symbol: "checkmark.circle.fill", tint: .systemGreen)
+        announce("已复制路径")
     }
 
     func copySelectedNames() {
@@ -2396,6 +2552,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         pb.clearContents()
         pb.setString(names.joined(separator: "\n"), forType: .string)
         flashFeedback(symbol: "checkmark.circle.fill", tint: .systemGreen)
+        announce("已复制文件名")
     }
 
     func copySelectedParentPaths() {
@@ -2413,6 +2570,7 @@ final class SearchWindowController: NSObject, NSTableViewDataSource, NSTableView
         pb.clearContents()
         pb.setString(parents.joined(separator: "\n"), forType: .string)
         flashFeedback(symbol: "checkmark.circle.fill", tint: .systemGreen)
+        announce("已复制所在文件夹路径")
     }
 
     @objc func openParentFolderSelected() {
@@ -2523,6 +2681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           self?.searchWC.externalBuildFinished(ok: ok, error: err)
                       },
                       onExit: { [weak self] in
+                          DiagnosticLog.write("watcher exited")
                           FileHandle.standardError.write(Data("clingx: 索引监听进程已退出\n".utf8))
                           self?.searchWC.externalBuildAborted()
                       })
@@ -2635,6 +2794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         appDelegate = self
+        DiagnosticLog.write("launch version=\(appVersionString())")
         NSApp.setActivationPolicy(.accessory)
         let argsAtLaunch = CommandLine.arguments
         let forceOnboardingAtLaunch = !argsAtLaunch.contains("--no-onboarding")
@@ -2701,6 +2861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DiagnosticLog.write("terminate")
         watcher.stop()
         searchWC.shutdown()
     }
@@ -2722,6 +2883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return noErr
         }, 1, &eventType, nil, &eventHandlerRef)
         if status != noErr {
+            DiagnosticLog.write("hotkey handler install failed status=\(status)")
             FileHandle.standardError.write(Data("安装热键事件处理器失败：\(status)\n".utf8))
         }
     }
@@ -2745,6 +2907,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 hotKeyRefs.append(ref)
             } else {
                 configErrors.append("快捷键 \(f.hotkey)（\(f.name)）注册失败，可能已被占用")
+                DiagnosticLog.write("hotkey register failed hotkey=\(f.hotkey) status=\(status)")
                 FileHandle.standardError.write(Data("快捷键 \(f.hotkey)（\(f.name)）注册失败：OSStatus \(status)\n".utf8))
             }
         }
@@ -2809,9 +2972,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIndexMenuItem()
         updateLoginItemMenuItem()
         updateAutoRefreshMenuItem()
-        let updateItem = NSMenuItem(title: "检查更新…", action: #selector(checkUpdatesClicked(_:)), keyEquivalent: "")
-        updateItem.target = self
-        menu.addItem(updateItem)
+        let logItem = NSMenuItem(title: "打开诊断日志", action: #selector(openDiagnosticLog(_:)), keyEquivalent: "")
+        logItem.target = self
+        menu.addItem(logItem)
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: "退出 clingx 热键", action: #selector(quitClicked(_:)), keyEquivalent: "q")
         quitItem.target = self
@@ -2890,6 +3053,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try service.register()
             }
         } catch {
+            DiagnosticLog.write("login item failed: \(error.localizedDescription)")
             FileHandle.standardError.write(Data("clingx: 登录项设置失败：\(error.localizedDescription)\n".utf8))
         }
         if service.status == .requiresApproval {
@@ -2918,52 +3082,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func checkUpdatesClicked(_ sender: Any?) {
-        checkForUpdates()
-    }
-
-    func showInfoAlert(title: String, text: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = text
-        alert.addButton(withTitle: "好")
-        alert.runModal()
-    }
-
-    func checkForUpdates() {
-        guard let url = URL(string: "https://api.github.com/repos/Yxuan18/clingx/releases/latest") else { return }
-        var req = URLRequest(url: url)
-        req.setValue("clingx", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 10
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                guard let data = data,
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let tag = obj["tag_name"] as? String else {
-                    self.showInfoAlert(title: "检查更新失败", text: "无法获取最新版本信息，请检查网络后重试。")
-                    return
-                }
-                let remote = (tag.hasPrefix("v") || tag.hasPrefix("V")) ? String(tag.dropFirst()) : tag
-                let current = appVersionString()
-                if isNewerVersion(remote, than: current) {
-                    NSApp.activate(ignoringOtherApps: true)
-                    let alert = NSAlert()
-                    alert.messageText = "发现新版本 v\(remote)"
-                    alert.informativeText = "当前版本 v\(current)。打开下载页获取新版 DMG，把 clingx 拖入 Applications 即可。"
-                    alert.addButton(withTitle: "下载")
-                    alert.addButton(withTitle: "稍后")
-                    if alert.runModal() == .alertFirstButtonReturn {
-                        let html = (obj["html_url"] as? String).flatMap(URL.init(string:))
-                            ?? URL(string: "https://github.com/Yxuan18/clingx/releases/latest")!
-                        NSWorkspace.shared.open(html)
-                    }
-                } else {
-                    self.showInfoAlert(title: "已是最新版本", text: "当前版本 v\(current)。")
-                }
-            }
-        }.resume()
+    @objc func openDiagnosticLog(_ sender: Any?) {
+        let url = diagnosticLogURL()
+        if !FileManager.default.fileExists(atPath: url.path) {
+            DiagnosticLog.write("打开诊断日志：文件尚未创建")
+        }
+        NSWorkspace.shared.open(url)
     }
 
     @objc func quitClicked(_ sender: Any?) {
@@ -3008,6 +3132,7 @@ if cliArgs.contains("--help") || cliArgs.contains("-h") {
 
     --check-config  只校验配置并打印结果，不启动界面
     --self-test     运行内置纯函数自检（CI 使用）
+    --ui-self-test  运行进程内 UI 交互自检（合成按键事件，自动恢复剪贴板）
     --show          启动后直接打开搜索面板（可用 --query "关键字" 预填）
     """)
     exit(0)
@@ -3017,6 +3142,9 @@ if cliArgs.contains("--check-config") {
 }
 if cliArgs.contains("--self-test") {
     exit(runSelfTests())
+}
+if cliArgs.contains("--ui-self-test") {
+    exit(runUISelfTests())
 }
 
 let app = NSApplication.shared

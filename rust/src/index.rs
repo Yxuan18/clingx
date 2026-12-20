@@ -21,7 +21,7 @@ use std::ffi::{c_void, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
@@ -41,6 +41,9 @@ pub const MAGIC: &[u8; 8] = b"CLINGX01";
 pub const VERSION: u32 = 2;
 pub const HEADER_SIZE: usize = 192;
 pub const V1_HEADER_SIZE: usize = 128;
+// v2 头部的保留字节 [144..152)：非零时保存整份索引的 FNV-1a 64 校验和
+// （计算时跳过这 8 个字节）；旧索引该字段为 0，按 legacy 兼容读取。
+pub const CHECKSUM_OFF: usize = 144;
 
 const SKIP_DIRS: [&str; 4] = ["/System/Volumes", "/Volumes", "/dev", "/private/var/folders"];
 
@@ -87,6 +90,13 @@ pub fn db_path(override_path: Option<&str>) -> String {
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn harden_parent_dir(parent: &Path) {
+    // 默认数据目录改为仅当前用户可访问（0700）；自定义路径不改动父目录权限。
+    if parent.ends_with("Application Support/clingx") {
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
 }
 
 #[inline]
@@ -791,6 +801,76 @@ fn tmp_path_for(target: &Path) -> PathBuf {
     parent.join(format!(".index-{}-{}.tmp", std::process::id(), nanos % 1_000_000_000))
 }
 
+fn compute_file_checksum(path: &Path) -> io::Result<u64> {
+    let mut f = File::open(path)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut pos: u64 = 0;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for (i, b) in buf[..n].iter().enumerate() {
+            let p = pos + i as u64;
+            if p >= CHECKSUM_OFF as u64 && p < (CHECKSUM_OFF + 8) as u64 {
+                continue;
+            }
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        pos += n as u64;
+    }
+    Ok(hash)
+}
+
+#[derive(Debug)]
+pub struct VerifyInfo {
+    pub db: String,
+    pub files: u64,
+    pub dirs: u64,
+    pub checksum: &'static str,
+}
+
+/// 结构校验 + 全文件校验和（旧版无校验和的 v2/v1 索引返回 legacy）。
+pub fn verify(db: &str) -> io::Result<VerifyInfo> {
+    let idx = Index::open(db)?;
+    let path = Path::new(db);
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len() as usize;
+    let n_req = len.min(HEADER_SIZE);
+    if n_req < 12 {
+        return Err(invalid("索引文件过小"));
+    }
+    let mut hdr = vec![0u8; n_req];
+    f.read_exact(&mut hdr)?;
+    let version = u32::from_le_bytes(hdr[8..12].try_into().map_err(|_| invalid("索引头部损坏"))?);
+    let checksum = if version >= 2 && n_req >= CHECKSUM_OFF + 8 {
+        let stored = u64::from_le_bytes(
+            hdr[CHECKSUM_OFF..CHECKSUM_OFF + 8]
+                .try_into()
+                .map_err(|_| invalid("索引头部损坏"))?,
+        );
+        if stored == 0 {
+            "legacy"
+        } else {
+            let actual = compute_file_checksum(path)?;
+            if actual != stored {
+                return Err(invalid("索引校验和不匹配（文件可能已损坏）"));
+            }
+            "ok"
+        }
+    } else {
+        "legacy"
+    };
+    Ok(VerifyInfo {
+        db: db.to_string(),
+        files: idx.files,
+        dirs: idx.dirs,
+        checksum,
+    })
+}
+
 pub fn build(
     db: &str,
     roots: &[String],
@@ -799,7 +879,13 @@ pub fn build(
     let target = PathBuf::from(db);
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
+            let existed = parent.exists();
             fs::create_dir_all(parent)?;
+            if existed {
+                harden_parent_dir(parent);
+            } else {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
     }
     let root_list = discover_roots(roots);
@@ -844,6 +930,7 @@ fn write_index_file(
     let count = entries.len();
     let write_result = (|| -> io::Result<()> {
         let f = File::create(&tmp_path)?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
         let mut w = BufWriter::with_capacity(1 << 20, f);
         w.write_all(&[0u8; HEADER_SIZE])?;
         let mut pos: u64 = HEADER_SIZE as u64;
@@ -980,6 +1067,13 @@ fn write_index_file(
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&h)?;
+        f.flush()?;
+        f.sync_all()?;
+        drop(f);
+        let checksum = compute_file_checksum(tmp_path)?;
+        let mut f = fs::OpenOptions::new().write(true).open(tmp_path)?;
+        f.seek(SeekFrom::Start(CHECKSUM_OFF as u64))?;
+        f.write_all(&checksum.to_le_bytes())?;
         f.flush()?;
         f.sync_all()?;
         Ok(())
@@ -1553,7 +1647,14 @@ impl Drop for Index {
 impl Index {
     pub fn open(path: &str) -> io::Result<Index> {
         let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
+        let meta = file.metadata()?;
+        let len = meta.len() as usize;
+        if meta.mode() & 0o777 != 0o600 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            if let Some(parent) = Path::new(path).parent() {
+                harden_parent_dir(parent);
+            }
+        }
         if len < V1_HEADER_SIZE {
             return Err(invalid("索引文件过小"));
         }
@@ -2074,6 +2175,75 @@ mod tests {
     }
 
     #[test]
+    fn verify_detects_payload_corruption() {
+        let dir = std::env::temp_dir().join(format!("clingx-verify-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hello.txt"), b"abc").unwrap();
+        let db = dir.join("idx.bin");
+        let db_str = db.to_string_lossy().to_string();
+        let root = dir.to_string_lossy().to_string();
+        let mut noop = |_: u64| {};
+        build(&db_str, &[root], &mut noop).unwrap();
+        let info = verify(&db_str).unwrap();
+        assert_eq!(info.checksum, "ok");
+        let idx = Index::open(&db_str).unwrap();
+        assert!(idx.find_by_path(&format!("{}/hello.txt", dir.to_string_lossy())).is_some());
+        drop(idx);
+
+        let mut bytes = fs::read(&db).unwrap();
+        let size_off = u64::from_le_bytes(bytes[96..104].try_into().unwrap()) as usize;
+        bytes[size_off] ^= 0x01;
+        let corrupt = dir.join("corrupt.bin");
+        fs::write(&corrupt, &bytes).unwrap();
+        let corrupt_str = corrupt.to_string_lossy().to_string();
+        assert!(Index::open(&corrupt_str).is_ok(), "payload bit flip should stay structurally readable");
+        let err = verify(&corrupt_str).unwrap_err().to_string();
+        assert!(err.contains("校验和"), "unexpected error: {err}");
+
+        // 旧索引（校验和字段为 0）仍可验证为 legacy。
+        let mut legacy = fs::read(&db).unwrap();
+        legacy[CHECKSUM_OFF..CHECKSUM_OFF + 8].copy_from_slice(&0u64.to_le_bytes());
+        let legacy_path = dir.join("legacy.bin");
+        fs::write(&legacy_path, &legacy).unwrap();
+        let legacy_info = verify(&legacy_path.to_string_lossy()).unwrap();
+        assert_eq!(legacy_info.checksum, "legacy");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_file_permissions_are_private() {
+        let base = std::env::temp_dir().join(format!("clingx-perm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("Library/Application Support/clingx");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(Path::new(&dir_for_test(&base)).join("hello.txt"), b"abc").unwrap();
+        let db = data_dir.join("index.bin");
+        let db_str = db.to_string_lossy().to_string();
+        let root = base.to_string_lossy().to_string();
+        let mut noop = |_: u64| {};
+        build(&db_str, &[root], &mut noop).unwrap();
+        let file_mode = fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "index file should be private");
+        assert_eq!(dir_mode, 0o700, "default data dir should be private");
+
+        // 旧版本留下的 0644 文件在打开时收紧到 0600。
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = Index::open(&db_str).unwrap();
+        let fixed = fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fixed, 0o600);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn dir_for_test(base: &Path) -> String {
+        let root = base.join("root");
+        let _ = fs::create_dir_all(&root);
+        root.to_string_lossy().to_string()
+    }
+
+    #[test]
     fn corrupt_index_is_rejected() {
         let dir = std::env::temp_dir().join(format!("clingx-idx-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2099,6 +2269,56 @@ mod tests {
 
         let idx = Index::open(&db_str).unwrap();
         assert!(idx.find_by_path(&format!("{}/hello.txt", dir.to_string_lossy())).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_index_variants_never_panic() {
+        let dir = std::env::temp_dir().join(format!("clingx-fuzz-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hello.txt"), b"abc").unwrap();
+        let db = dir.join("idx.bin");
+        let db_str = db.to_string_lossy().to_string();
+        let root = dir.to_string_lossy().to_string();
+        let mut noop = |_: u64| {};
+        build(&db_str, &[root], &mut noop).unwrap();
+        let bytes = fs::read(&db).unwrap();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for i in 0..200 {
+            let path = dir.join(format!("mut-{}.bin", i));
+            let mut mutated = bytes.clone();
+            match i % 4 {
+                0 => {
+                    let cut = next() % mutated.len().max(1);
+                    mutated.truncate(cut);
+                }
+                1 => {
+                    let off = next() % mutated.len().max(1);
+                    mutated[off] = (mutated[off] as usize ^ (next() & 0xff)) as u8;
+                }
+                2 => {
+                    let off = next() % 64;
+                    mutated[off] = (next() & 0xff) as u8;
+                }
+                _ => {
+                    for _ in 0..8 {
+                        if mutated.is_empty() {
+                            break;
+                        }
+                        let off = next() % mutated.len();
+                        mutated[off] ^= 0xff;
+                    }
+                }
+            }
+            fs::write(&path, &mutated).unwrap();
+            let _ = Index::open(&path.to_string_lossy());
+            let _ = verify(&path.to_string_lossy());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

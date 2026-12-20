@@ -6,11 +6,11 @@ import hmac
 import json
 import mimetypes
 import os
-import re
 import secrets
 import shutil
+import socket
 import stat
-import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -160,20 +160,11 @@ ensureAuth();
 """
 
 
-def list_addresses() -> list[str]:
-    """从 ifconfig 列出可访问的非回环 IPv4 地址（含 Tailscale 100.x）。"""
-    addrs: list[str] = []
-    try:
-        out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return addrs
-    for match in re.finditer(r"\binet (\d+\.\d+\.\d+\.\d+)\b", out):
-        ip = match.group(1)
-        if ip.startswith("127.") or ip.startswith("169.254.") or ip == "0.0.0.0":
-            continue
-        if ip not in addrs:
-            addrs.append(ip)
-    return addrs
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def is_loopback_host(host: str) -> bool:
+    return host.strip().lower() in LOOPBACK_HOSTS
 
 
 def _content_disposition(filename: str) -> str:
@@ -265,6 +256,7 @@ def make_handler(config: ServerConfig):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"clingx/{__version__}"
         protocol_version = "HTTP/1.1"
+        timeout = 15
 
         # ---- 工具 ----
         def log_message(self, fmt, *args):  # noqa: N802
@@ -555,9 +547,19 @@ def make_handler(config: ServerConfig):
     return Handler
 
 
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def create_server(host: str = "127.0.0.1", port: int = 8765, config: ServerConfig | None = None) -> ThreadingHTTPServer:
+    if not is_loopback_host(host):
+        raise ValueError(f"文件服务器仅支持本机回环地址（127.0.0.1 / ::1 / localhost），拒绝监听 {host}")
+    bind_host = host.strip()
+    if bind_host.startswith("[") and bind_host.endswith("]"):
+        bind_host = bind_host[1:-1]
+    server_cls = _IPv6ThreadingHTTPServer if ":" in bind_host else ThreadingHTTPServer
     config = config or ServerConfig()
-    httpd = ThreadingHTTPServer((host, port), make_handler(config))
+    httpd = server_cls((bind_host, port), make_handler(config))
     httpd.daemon_threads = True
     httpd.config = config  # type: ignore[attr-defined]
     return httpd
@@ -565,18 +567,17 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, config: ServerConfi
 
 def serve(host: str = "127.0.0.1", port: int = 8765, db: str | None = None,
           token: str | None = None, no_token: bool = False, deep: bool = False) -> int:
-    config = ServerConfig(db=db, token=token, no_token=no_token, deep=deep)
-    httpd = create_server(host, port, config)
+    try:
+        config = ServerConfig(db=db, token=token, no_token=no_token, deep=deep)
+        httpd = create_server(host, port, config)
+    except (ValueError, OSError) as exc:
+        print(f"clingx serve: {exc}", file=sys.stderr)
+        return 1
     actual_port = httpd.server_address[1]
     suffix = "" if no_token else f"#token={config.token}"
-    print(f"clingx 文件服务器已启动，监听 {host}:{actual_port}", flush=True)
-    if host in ("0.0.0.0", "::"):
-        print(f"  本机：http://127.0.0.1:{actual_port}/{suffix}", flush=True)
-        for ip in list_addresses():
-            print(f"  网络：http://{ip}:{actual_port}/{suffix}", flush=True)
-        print("  警告：正在监听所有网络接口，流量为明文 HTTP；仅在可信局域网使用。", flush=True)
-    else:
-        print(f"  地址：http://{host}:{actual_port}/{suffix}", flush=True)
+    shown_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    print(f"clingx 文件服务器已启动（仅本机），监听 {host}:{actual_port}", flush=True)
+    print(f"  地址：http://{shown_host}:{actual_port}/{suffix}", flush=True)
     if no_token:
         print("  警告：已用 --no-token 关闭访问令牌，任何能访问该端口的人都能读取索引中的文件。", flush=True)
     try:

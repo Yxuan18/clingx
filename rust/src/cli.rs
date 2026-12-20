@@ -29,9 +29,10 @@ fn print_help() {
                   [--content-root DIR] [--max-size SIZE] [--rg-arg ARG]
   clingx index build [--db PATH] [--root DIR …]
   clingx index stats [--db PATH] [--json]
+  clingx index verify [--db PATH] [--json]
   clingx serve [--host HOST] [--port PORT] [--token TOKEN] [--no-token] [--db PATH] [--deep]
                [--content-root DIR] [--max-size SIZE] [--rg-arg ARG]
-               默认只监听 127.0.0.1；--host 0.0.0.0 才暴露到局域网（明文 HTTP，需可信网络）
+               仅支持本机回环地址（127.0.0.1 / ::1 / localhost），非回环地址会被拒绝
   clingx engine [--db PATH]          内部持久搜索进程（helper 使用；stdin/stdout 逐行 JSON）
   clingx watch [--db PATH] [--root DIR …] [--debounce SECS] [--min-interval SECS]
                内部索引监听进程：FSEvents 防抖后自动重建索引，stdout 逐行报告 JSON 事件
@@ -318,8 +319,42 @@ fn cmd_index(action: &str, args: &[String]) -> i32 {
             println!("roots：{}", st.roots);
             0
         }
+        "verify" => match index::verify(&dbp) {
+            Ok(info) => {
+                if json_out {
+                    println!(
+                        "{{\"ok\":true,\"db\":{},\"files\":{},\"dirs\":{},\"checksum\":{}}}",
+                        json::quote(&info.db),
+                        info.files,
+                        info.dirs,
+                        json::quote(info.checksum)
+                    );
+                } else {
+                    println!(
+                        "索引完整：{} 个文件，{} 个文件夹（校验和：{}）",
+                        index::commafy(info.files),
+                        index::commafy(info.dirs),
+                        info.checksum
+                    );
+                    println!("索引文件：{}", info.db);
+                }
+                0
+            }
+            Err(e) => {
+                if json_out {
+                    println!(
+                        "{{\"ok\":false,\"db\":{},\"error\":{}}}",
+                        json::quote(&dbp),
+                        json::quote(&e.to_string())
+                    );
+                } else {
+                    eprintln!("索引校验失败：{}", e);
+                }
+                1
+            }
+        },
         other => {
-            eprintln!("clingx index: 未知子命令：{}（可用：build、stats）", other);
+            eprintln!("clingx index: 未知子命令：{}（可用：build、stats、verify）", other);
             2
         }
     }
@@ -577,7 +612,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "search" => cmd_search(&args[1..]),
         "index" => {
             if args.len() < 2 {
-                eprintln!("clingx index: 需要子命令：build 或 stats");
+                eprintln!("clingx index: 需要子命令：build、stats 或 verify");
                 return 2;
             }
             cmd_index(&args[1], &args[2..])

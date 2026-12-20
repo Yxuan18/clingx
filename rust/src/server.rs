@@ -7,6 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -228,29 +229,11 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     acc == 0 && a.len() == b.len()
 }
 
-pub fn list_addresses() -> Vec<String> {
-    let out = match std::process::Command::new("ifconfig").output() {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut addrs: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let t: Vec<&str> = line.split_whitespace().collect();
-        if t.len() >= 2 && t[0] == "inet" {
-            let ip = t[1];
-            if ip.starts_with("127.") || ip.starts_with("169.254.") || ip == "0.0.0.0" {
-                continue;
-            }
-            if !ip.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                continue;
-            }
-            if !addrs.iter().any(|a| a == ip) {
-                addrs.push(ip.to_string());
-            }
-        }
-    }
-    addrs
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -1183,7 +1166,20 @@ pub fn serve(
         no_token,
         deep,
     });
-    let listener = match TcpListener::bind((host, port)) {
+    if !is_loopback_host(host) {
+        eprintln!(
+            "clingx serve: 文件服务器仅支持本机回环地址（127.0.0.1 / ::1 / localhost），拒绝监听 {}",
+            host
+        );
+        return 1;
+    }
+    let bind_host = host.trim();
+    let bind_host = bind_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(bind_host)
+        .to_string();
+    let listener = match TcpListener::bind((bind_host.as_str(), port)) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("启动失败：{}", e);
@@ -1199,25 +1195,33 @@ pub fn serve(
     } else {
         format!("#token={}", cfg.token)
     };
-    println!("clingx 文件服务器已启动，监听 {}:{}", host, actual_port);
-    if host == "0.0.0.0" || host == "::" {
-        println!("  本机：http://127.0.0.1:{}/{}", actual_port, suffix);
-        for ip in list_addresses() {
-            println!("  网络：http://{}:{}/{}", ip, actual_port, suffix);
-        }
-        println!("  警告：正在监听所有网络接口，流量为明文 HTTP；仅在可信局域网使用。");
+    let shown_host = if bind_host.contains(':') && !bind_host.starts_with('[') {
+        format!("[{}]", bind_host)
     } else {
-        println!("  地址：http://{}:{}/{}", host, actual_port, suffix);
-    }
+        bind_host.clone()
+    };
+    println!("clingx 文件服务器已启动（仅本机），监听 {}:{}", host, actual_port);
+    println!("  地址：http://{}:{}/{}", shown_host, actual_port, suffix);
     if no_token {
         println!("  警告：已用 --no-token 关闭访问令牌，任何能访问该端口的人都能读取索引中的文件。");
     }
     let _ = io::stdout().flush();
+    let active = Arc::new(AtomicUsize::new(0));
+    const MAX_LOCAL_CONNECTIONS: usize = 64;
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
+                if active.fetch_add(1, Ordering::SeqCst) >= MAX_LOCAL_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(s);
+                    continue;
+                }
+                let active_guard = Arc::clone(&active);
                 let c = Arc::clone(&cfg);
-                thread::spawn(move || handle_connection(s, c));
+                thread::spawn(move || {
+                    handle_connection(s, c);
+                    active_guard.fetch_sub(1, Ordering::SeqCst);
+                });
             }
             Err(_) => continue,
         }

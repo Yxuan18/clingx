@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -488,6 +489,60 @@ class ParitySearchTests(ParityBase):
             data = json.loads(proc.stdout)
             self.assertFalse(data["exists"])
 
+    def test_index_permissions_verify_and_recovery(self):
+        for path in (self.py_db, self.rs_db):
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        for binary, db in ((PY_BIN, self.py_db), (RUST_BIN, self.rs_db)):
+            args = [binary, "index", "verify", "--db", db, "--json"]
+            if binary == PY_BIN:
+                args = [sys.executable] + args
+            proc = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertTrue(data["ok"])
+            self.assertIn("checksum", data)
+            self.assertEqual(data["files"], 14)
+
+        # 默认应用数据目录：父目录 0700、索引文件 0600（Python 与 Rust 均如此）。
+        private_root = os.path.join(self.base, "private-root")
+        os.makedirs(private_root)
+        with open(os.path.join(private_root, "x.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        for binary, name in ((PY_BIN, "py"), (RUST_BIN, "rs")):
+            data_dir = os.path.join(self.base, f"home-{name}", "Library",
+                                    "Application Support", "clingx")
+            os.makedirs(data_dir)
+            os.chmod(data_dir, 0o755)
+            db = os.path.join(data_dir, "index.sqlite" if binary == PY_BIN else "index.bin")
+            args = [binary, "index", "build", "--db", db, "--root", private_root]
+            if binary == PY_BIN:
+                args = [sys.executable] + args
+            proc = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(stat.S_IMODE(os.stat(db).st_mode), 0o600, f"{name} file")
+            self.assertEqual(stat.S_IMODE(os.stat(data_dir).st_mode), 0o700, f"{name} dir")
+
+        # Rust 校验和能发现载荷位翻转；Python 能发现损坏的数据库文件。
+        rust_copy = os.path.join(self.base, "rust-corrupt.bin")
+        with open(self.rs_db, "rb") as fh:
+            raw = bytearray(fh.read())
+        size_off = int.from_bytes(raw[96:104], "little")
+        raw[size_off] ^= 0x01
+        with open(rust_copy, "wb") as fh:
+            fh.write(raw)
+        proc = subprocess.run([RUST_BIN, "index", "verify", "--db", rust_copy, "--json"],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+
+        py_copy = os.path.join(self.base, "py-corrupt.sqlite")
+        with open(py_copy, "wb") as fh:
+            fh.write(b"not a sqlite database")
+        proc = subprocess.run([sys.executable, PY_BIN, "index", "verify", "--db", py_copy, "--json"],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+
     def test_home_ranking(self):
         # A way 按路径排在 Home 前；把 HOME 指向 Home 后，个人目录里的同名文件应当排第一
         env = dict(os.environ, HOME=self.home)
@@ -696,6 +751,15 @@ class RustServerTests(ParityBase):
         self.assertEqual(status, 400)
         status, _, _ = self.get("/nope")
         self.assertEqual(status, 404)
+
+    def test_server_rejects_non_loopback(self):
+        proc = subprocess.run(
+            [RUST_BIN, "serve", "--host", "0.0.0.0", "--port", "0",
+             "--token", "secret", "--db", self.rs_db],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("回环", proc.stderr)
 
     def test_server_missing_index(self):
         missing = os.path.join(self.base, "none.bin")

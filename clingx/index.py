@@ -6,6 +6,7 @@ import errno
 import os
 import re as _re
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -35,6 +36,25 @@ CREATE TABLE files(
 ) WITHOUT ROWID;
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+
+
+def _harden_parent_dir(parent: str) -> None:
+    if parent.endswith(os.path.join("Application Support", "clingx")):
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+
+
+def _harden_existing(target: str) -> None:
+    if not os.path.exists(target):
+        return
+    try:
+        if stat.S_IMODE(os.stat(target).st_mode) != 0o600:
+            os.chmod(target, 0o600)
+    except OSError:
+        pass
+    _harden_parent_dir(os.path.dirname(target))
 
 
 def db_path(override: str | None = None) -> str:
@@ -192,7 +212,16 @@ def walk_roots(roots: list[str], on_progress=None, skip_paths: set[str] | None =
 def build_index(db: str | None = None, roots: list[str] | None = None, progress=None) -> dict:
     """扫描并写入索引。先写临时文件，完成后原子替换，避免搜索读到半成品。"""
     target = db_path(db)
-    os.makedirs(os.path.dirname(target), exist_ok=True)
+    parent = os.path.dirname(target)
+    existed = os.path.isdir(parent)
+    os.makedirs(parent, exist_ok=True)
+    if existed:
+        _harden_parent_dir(parent)
+    else:
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
     root_list = discover_roots(roots)
     tmp_fd, tmp_path = tempfile.mkstemp(prefix=".index-", suffix=".sqlite", dir=os.path.dirname(target))
     os.close(tmp_fd)
@@ -262,6 +291,7 @@ def build_index(db: str | None = None, roots: list[str] | None = None, progress=
         conn.execute("PRAGMA optimize")
         conn.close()
         os.replace(tmp_path, target)
+        _harden_existing(target)
     except BaseException:
         if old_conn is not None:
             old_conn.close()
@@ -283,6 +313,7 @@ def stats(db: str | None = None) -> dict:
     target = db_path(db)
     if not os.path.exists(target):
         return {"db": target, "exists": False}
+    _harden_existing(target)
     conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
     try:
         meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
@@ -321,10 +352,37 @@ def _sqlite_regexp(pattern: str, value: str | None) -> int:
 
 def connect(db: str | None = None) -> sqlite3.Connection:
     target = db_path(db)
+    _harden_existing(target)
     conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.create_function("REGEXP", 2, _sqlite_regexp, deterministic=True)
     return conn
+
+
+def verify(db: str | None = None) -> dict:
+    target = db_path(db)
+    result: dict = {"ok": False, "db": target}
+    if not os.path.exists(target):
+        result["error"] = "索引不存在"
+        return result
+    _harden_existing(target)
+    try:
+        conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+        try:
+            check = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            if check != "ok":
+                result["error"] = f"数据库完整性检查失败：{check}"
+                return result
+            files = conn.execute("SELECT COUNT(*) FROM files WHERE is_dir=0").fetchone()[0]
+            dirs = conn.execute("SELECT COUNT(*) FROM files WHERE is_dir=1").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        result["error"] = f"数据库无法读取：{exc}"
+        return result
+    result.update({"ok": True, "files": int(files), "dirs": int(dirs),
+                   "checksum": "sqlite-integrity"})
+    return result
 
 
 def main(argv=None) -> int:
@@ -338,6 +396,9 @@ def main(argv=None) -> int:
     s = sub.add_parser("stats", help="显示索引统计")
     s.add_argument("--db")
     s.add_argument("--json", action="store_true", help="输出 JSON")
+    v = sub.add_parser("verify", help="校验索引完整性")
+    v.add_argument("--db")
+    v.add_argument("--json", action="store_true", help="输出 JSON")
     args = parser.parse_args(argv)
     if args.cmd == "build":
         def progress(n):
@@ -349,6 +410,18 @@ def main(argv=None) -> int:
         print(f"索引完成：{info['files']:,} 个文件，{info['dirs']:,} 个文件夹，用时 {info['duration_s']} 秒")
         print(f"数据库：{info['db']}")
         return 0
+    if args.cmd == "verify":
+        import json as _json
+        info = verify(args.db)
+        if getattr(args, "json", False):
+            print(_json.dumps(info, ensure_ascii=False))
+        elif info.get("ok"):
+            print(f"索引完整：{info['files']:,} 个文件，{info['dirs']:,} 个文件夹"
+                  f"（校验和：{info.get('checksum', 'ok')}）")
+            print(f"索引文件：{info['db']}")
+        else:
+            print(f"索引校验失败：{info.get('error', '未知错误')}", file=sys.stderr)
+        return 0 if info.get("ok") else 1
     info = stats(args.db)
     if getattr(args, "json", False):
         import json as _json

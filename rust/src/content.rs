@@ -618,7 +618,7 @@ fn search_term(term_lower: &str, opts: std::sync::Arc<DeepOptions>) -> HashSet<S
         handles.push(std::thread::spawn(move || loop {
             let dir = {
                 let (lock, cv) = &*state;
-                let mut st = lock.lock().unwrap();
+                let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
                 loop {
                     if let Some(d) = st.queue.pop_front() {
                         st.active += 1;
@@ -628,7 +628,7 @@ fn search_term(term_lower: &str, opts: std::sync::Arc<DeepOptions>) -> HashSet<S
                         cv.notify_all();
                         return;
                     }
-                    st = cv.wait(st).unwrap();
+                    st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
                 }
             };
             let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
@@ -643,14 +643,17 @@ fn search_term(term_lower: &str, opts: std::sync::Arc<DeepOptions>) -> HashSet<S
                         subdirs.push(path);
                     } else if meta.is_file() {
                         if let Some(hit) = scan_file(&path, &term, &opts) {
-                            results.lock().unwrap().insert(hit);
+                            results
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(hit);
                         }
                     }
                 }
             }
             {
                 let (lock, cv) = &*state;
-                let mut st = lock.lock().unwrap();
+                let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
                 st.active -= 1;
                 for d in subdirs {
                     st.queue.push_back(d);
@@ -664,7 +667,7 @@ fn search_term(term_lower: &str, opts: std::sync::Arc<DeepOptions>) -> HashSet<S
     }
     std::sync::Arc::try_unwrap(results)
         .ok()
-        .map(|m| m.into_inner().unwrap())
+        .map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()))
         .unwrap_or_default()
 }
 

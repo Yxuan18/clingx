@@ -736,9 +736,38 @@ class ServerTests(FixtureBase):
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             self.assertEqual(len(zf.namelist()), 2)
 
-    def test_addresses_filter(self):
-        addrs = server.list_addresses()
-        self.assertTrue(all(not a.startswith("127.") and not a.startswith("169.254.") for a in addrs))
+    def test_server_rejects_non_loopback(self):
+        with self.assertRaises(ValueError):
+            server.create_server("0.0.0.0", 0, self.config)
+        self.assertTrue(server.is_loopback_host("127.0.0.1"))
+        self.assertTrue(server.is_loopback_host("localhost"))
+        self.assertTrue(server.is_loopback_host("::1"))
+        self.assertFalse(server.is_loopback_host("0.0.0.0"))
+
+    def test_server_binds_ipv6_loopback(self):
+        for host in ("::1", "[::1]"):
+            httpd = server.create_server(host, 0, self.config)
+            try:
+                self.assertIn(":", httpd.server_address[0])
+            finally:
+                httpd.server_close()
+
+
+class PrivacyTests(unittest.TestCase):
+    def test_no_outbound_network_clients(self):
+        files = [os.path.join(ROOT, "helper", "main.swift")]
+        for sub in ("rust/src", "clingx"):
+            base = os.path.join(ROOT, sub)
+            for name in os.listdir(base):
+                if name.endswith((".rs", ".py")):
+                    files.append(os.path.join(base, name))
+        forbidden = ("URLSession", "URLRequest", "api.github.com",
+                     "releases/latest", "reqwest", "ureq")
+        for path in files:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            for term in forbidden:
+                self.assertNotIn(term, text, f"{term} found in {path}")
 
 
 class CliTests(FixtureBase):

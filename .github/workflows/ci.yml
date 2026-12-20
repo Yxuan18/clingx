@@ -28,6 +28,9 @@ jobs:
       - name: Helper self-test
         run: ./bin/ClingXHelper --self-test
 
+      - name: Helper UI self-test
+        run: ./bin/ClingXHelper --ui-self-test
+
       - name: Install ripgrep (Python deep-search oracle)
         run: brew install ripgrep
 
